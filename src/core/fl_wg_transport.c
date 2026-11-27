@@ -107,9 +107,9 @@ static int write_all(sock_tr *s, const uint8_t *p, size_t n, int deadline_ms) {
 
 static int tcp_dial(sock_tr *s) {
     if (s->up) {
-        char e[160];
+        char e[sizeof s->base.last_error];
         int pfd = fl_upstream_dial(s->up, s->host, s->port, 5000, e, sizeof e);
-        if (pfd < 0) { snprintf(s->base.last_error, sizeof s->base.last_error, "%s", e); return -1; }
+        if (pfd < 0) { memcpy(s->base.last_error, e, sizeof e); s->base.last_error[sizeof s->base.last_error - 1] = 0; return -1; }
         set_nonblock(pfd);
         int on = 1;
         setsockopt(pfd, IPPROTO_TCP, TCP_NODELAY, &on, sizeof on);

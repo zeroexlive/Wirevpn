@@ -251,7 +251,7 @@ int fl_net_up(fl_net_state *st, const fl_net_plan *plan, const fl_gateway *gw, c
     if (fl_cmd_line(r, "ip link set %s up", FL_TUN_NAME)) { snprintf(err, errcap, "ip link set up failed"); goto fail; }
 
     /* protected routes: the gateway endpoint and excluded networks via the original route */
-    char how[96];
+    char how[sizeof st->gw.gw + sizeof st->gw.dev + 16];   /* "via " + gw + " dev " + dev */
     if (st->gw.dev[0]) {
         if (st->gw.gw[0]) snprintf(how, sizeof how, "via %s dev %s", st->gw.gw, st->gw.dev);
         else snprintf(how, sizeof how, "dev %s", st->gw.dev);

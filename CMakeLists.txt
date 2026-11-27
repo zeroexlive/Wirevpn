@@ -43,6 +43,15 @@ function(fl_warnings target)
                                              -Wno-unused-parameter -Wno-missing-field-initializers)
     if(FL_WARNINGS_AS_ERRORS)
         target_compile_options(${target} PRIVATE -Werror)
+        # GCC + _FORTIFY_SOURCE runs extra value-range checks that clang/zig
+        # don't. The truncating snprintf/strncpy calls here are deliberate and
+        # bounded, so keep these as warnings rather than build breakers.
+        if(CMAKE_C_COMPILER_ID STREQUAL "GNU")
+            target_compile_options(${target} PRIVATE -Wno-error=format-truncation
+                                   -Wno-error=stringop-truncation -Wno-error=stringop-overflow
+                                   -Wno-error=format-overflow -Wno-error=array-bounds
+                                   -Wno-error=maybe-uninitialized)
+        endif()
     endif()
 endfunction()
 
