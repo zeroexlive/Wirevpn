@@ -1,5 +1,38 @@
 # Changelog
 
+## 0.2.0 (unreleased): phase F2, VPN tunnel
+
+### Added
+- `fl_wg_crypto`: X25519, ChaCha20-Poly1305, HChaCha20/XChaCha20-Poly1305
+  (from OpenSSL's raw ChaCha20 keystream), BLAKE2s, HMAC-BLAKE2s, keyed
+  BLAKE2s-128, TAI64N. OpenSSL EVP only; no new dependency.
+- `fl_wg_noise`: Noise_IKpsk2 initiator and responder with a selectable
+  identifier (`v2` -> CorpLink), PSK, MAC1/MAC2, cookie replies, transport
+  data with a 2048-bit replay window, rekey/keepalive/give-up timers, and
+  the 0x81 detect-ping codec.
+- `fl_wg_transport`: pluggable UDP, WG-over-TCP (LE u32 framing, lazy 1 s
+  dial, 10 s write / 12 s read deadlines) and fd transports.
+- `fl_wg_dev`: data-plane thread (TUN fd <-> transport), packet queue during
+  handshakes, AUTO UDP->TCP switching, stats.
+- `fl_netcfg`: `utun` via TUNSETIFF, `ip` shell-outs through an injectable
+  runner, `nmcli device delete utun`, split/full routes, protected routes via
+  the original gateway, rollback, reverse teardown.
+- `fl_dns`: UDP DNS proxy with split-domain forwarding; resolv.conf
+  install/restore incl. symlinks.
+- `fl_vpn_api`: `/vpn/ping`, `/vpn/conn`, `/vpn/report`; `FL_HOST_NODE`
+  requests share the tenant jar and send `jwt-token`.
+- `fl_vpn`: connect/disconnect orchestration, 1010 retry, 3002 OTP,
+  60 s reports, thread-safe status, client lock shared with the UI.
+- CUI: Connect (mode, transport, OTP), VPN status panel, Disconnect;
+  sign-out disconnects first; closing the window disconnects.
+- TUI: Connect / Live status / Disconnect; clean teardown on signals.
+- Tests: `wg`, `wg_vectors_ref` (tests/ref/wg_ref.py), `framing`, `wgdev`,
+  `vpnapi`, `net`, `dns`, `vpn`, and a connect/disconnect pass in
+  `ui_headless`.
+
+### Fixed
+- The UI no longer reloads the gateway list after VPN jobs.
+
 ## 0.1.0 (unreleased): phase F1
 
 ### Added

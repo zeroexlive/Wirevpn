@@ -15,12 +15,14 @@
 
 #include "fl_api.h"
 #include "fl_login.h"
+#include "fl_vpn.h"
 #include "fl_worker.h"
 
 typedef enum fl_job_kind {
     FL_JOB_NONE = 0, FL_JOB_COMPANY, FL_JOB_START, FL_JOB_PASSWORD, FL_JOB_TOTP, FL_JOB_CODE_SEND,
     FL_JOB_CODE_VERIFY, FL_JOB_MFA_SEND, FL_JOB_MFA_VERIFY, FL_JOB_SELECT, FL_JOB_CHANGE_PW, FL_JOB_SKIP_PW,
-    FL_JOB_RADIUS, FL_JOB_VPN_LIST, FL_JOB_LOGOUT
+    FL_JOB_RADIUS, FL_JOB_VPN_LIST, FL_JOB_LOGOUT,
+    FL_JOB_VPN_CONNECT, FL_JOB_VPN_DISCONNECT
 } fl_job_kind;
 
 typedef struct fl_ui_state {
@@ -56,6 +58,16 @@ typedef struct fl_ui_state {
     fl_vpn_list vpn;
     int vpn_loaded;
     int vpn_selected;
+
+    /* tunnel (phase F2). fl_vpn_status_get is thread-safe, so the status
+     * panel is drawn even while the worker runs connect/disconnect. */
+    fl_vpn tunnel;
+    int tunnel_ok;
+    int conn_index;           /* gateway being connected (index into vpn) */
+    int mode_idx;             /* 0 Split, 1 Full */
+    int proto_idx;            /* 0 gateway default, 1 UDP, 2 TCP, 3 Auto */
+    char in_otp[32];
+    fl_vpn_opts *test_opts;   /* tests: replaces the privileged pieces (NULL in the app) */
 } fl_ui_state;
 
 /* config_path NULL = default location */
@@ -63,5 +75,11 @@ int  fl_ui_init(fl_ui_state *s, const char *config_path, fl_transport tr, char *
 void fl_ui_shutdown(fl_ui_state *s);
 /* draw one frame of the whole window content */
 void fl_ui_frame(cui_ctx *ui, fl_ui_state *s);
+/* what the Connect / Disconnect buttons do: queue the job on the worker.
+ * Return -1 when the worker is busy or nothing is selected. */
+int  fl_ui_connect_selected(fl_ui_state *s);
+int  fl_ui_disconnect(fl_ui_state *s);
+/* human summary of the tunnel (shared with the TUI) */
+void fl_ui_tunnel_summary(const fl_vpn_status *st, char *out, size_t cap);
 
 #endif

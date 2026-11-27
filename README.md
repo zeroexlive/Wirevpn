@@ -6,7 +6,9 @@ A clean-room client for FeiLian / CorpLink (Volcengine) written in C, with a
 It was built only from behavioural specifications of the official Linux
 client v3.2.16 (`SPEC_CLIENT_API.md`, `SPEC_VPN.md`). It contains no
 proprietary code. Phase F1 covers company activation, sign-in, the gateway
-list and sign-out. The VPN tunnel comes in phase F2.
+list and sign-out. Phase F2 adds the VPN tunnel: a user-space WireGuard
+implementation with the CorpLink Noise identifier, UDP and WG-over-TCP
+transports, the `utun` TUN device, routes, and a local DNS proxy.
 
 ## Status
 
@@ -22,9 +24,15 @@ list and sign-out. The VPN tunnel comes in phase F2.
 | Gateway list (`/api/vpn/list`) | done |
 | Logout (`/api/logout?logout_all=false&code=…`) | done |
 | CUI window: company code, adaptive login, MFA/OTP, gateway table, background worker | done |
-| Connect button | present but disabled (phase F2) |
 | Optional ANSI/termios terminal UI (`-DFL_BUILD_TUI=ON`) | done |
-| WireGuard tunnel, `/vpn/conn`, `/vpn/report`, TUN, DNS | phase F2 |
+| **F2** `/vpn/ping`, `/vpn/conn` (fresh X25519 key per connect, 1010 = retry with a new key, 3002 = OTP prompt), signed with mask 542 | done, unit-tested against the mock |
+| **F2** WireGuard Noise_IKpsk2 (CorpLink `v2` identifier or stock), PSK, MAC1/MAC2 + cookie replies, transport keys, replay window, rekey/keepalive timers (persistent keepalive 25 s) | done, known-answer + two-endpoint tests |
+| **F2** Transports: UDP, WG-over-TCP (LE u32 framing), AUTO (UDP, switch on handshake/session timeout) | done, tested over socketpairs |
+| **F2** TUN `utun` (TUNSETIFF) + `ip` shell-outs: MTU, address, split/full routes, gateway-protected routes, rollback on failure | commands unit-tested (recorded); real TUN only compile-tested |
+| **F2** DNS proxy on 127.0.0.1:53 (split domains -> `vpn_dns`), `/etc/resolv.conf` rewrite + restore (incl. symlinks) | tested on unprivileged ports / temp files |
+| **F2** `/vpn/report` type 100 every 60 s, type 101 on disconnect | done, tested |
+| **F2** CUI Connect/Disconnect + live status panel; TUI connect/status/disconnect | done; window path tested headless |
+| Vendor extras: 0x81 detect-ping ranking, MTU probing, server-pushed route/DNS changes, dynamic-domain routes, central DNS, SPA knock, auto-disconnect policies, DNS over TCP | not implemented (packet codec for 0x81 only) |
 
 ## Reports as Windows: no real system information is sent
 
@@ -113,6 +121,49 @@ On a normal distribution, drop the toolchain file. `find_library` /
 | `FL_CURL_LIB`, `FL_CRYPTO_LIB`, `FL_SSL_LIB`, `FL_X11_LIB` | found | full paths to the `.so` files |
 | `FL_CURL_INCLUDE_DIR`, `FL_OPENSSL_INCLUDE_DIR`, `FL_OPENSSL_COMMON_INCLUDE_DIR`, `FL_X11_INCLUDE_DIR` | found | header directories |
 
+## VPN (phase F2)
+
+Connect sequence (SPEC_VPN.md §7): privilege check, `GET /vpn/ping`, a fresh
+X25519 keypair, `POST https://<node>:<api_port>/vpn/conn` (Windows-spoofed
+query and UA, tenant cookies, `jwt-token` = cookie `vpn-token`, `Sign` per
+rule; local default mask 542). Then the TUN `utun` is created, given the
+address, MTU and routes, the DNS proxy starts and `/etc/resolv.conf` points
+at it. The WireGuard data plane starts and the client waits for the
+handshake (6 s, 12 s in AUTO). Afterwards `/vpn/report` type 100 goes out
+every 60 s. Disconnect sends type 101 and undoes everything in reverse.
+
+- Noise identifier: `protocol_version` `"v2"` selects
+  `CorpLink v1 vpn@feilian-----------`; anything else uses the stock
+  WireGuard identifier.
+- Routes: Split uses `vpn_route_split` / `v6_route_split`. Full uses
+  `vpn_route_full`; a `0.0.0.0/0` (or an empty list) becomes `0.0.0.0/1` +
+  `128.0.0.0/1`. The gateway IP and `exclude_route` /
+  `vpn_global_exclude.ips` go via the original default gateway, and the VPN
+  DNS servers get a /32 into the tunnel. WireGuard AllowedIPs are always
+  0/0, as in the vendor client.
+- DNS: names under `vpn_dns_domain_split` go to `vpn_dns` (in Full mode, or
+  with no split list, everything does). Other names go to the nameservers
+  resolv.conf had before. resolv.conf is restored on disconnect. It is
+  written 0644 (the vendor uses 0777).
+- `smac` (the MAC of the real interface) is never sent.
+- The default MTU is 1400 when `vpn_mtu` is absent (vendor default unknown).
+
+### Privileges for a real connect
+
+| Need | Why |
+|---|---|
+| `CAP_NET_ADMIN` | create `/dev/net/tun` device `utun`, `ip addr/link/route` |
+| `CAP_NET_BIND_SERVICE` | DNS proxy on 127.0.0.1:53 |
+| write access to `/etc` | replace `/etc/resolv.conf` (and restore it) |
+
+Simplest is root (`sudo corplink-tui`). Note that `ip` runs as a child and
+needs the capability too, so `setcap` on our binary alone is not enough
+unless `ip` also has it; root is the supported setup. The checks run before
+any request and fail with a clear message. If the process is killed with
+SIGKILL, routes and resolv.conf are not restored: run `ip link del utun`
+and put back resolv.conf by hand. SIGINT/SIGTERM/SIGHUP in the TUI, and
+closing the window, disconnect cleanly.
+
 ## Run
 
 ```sh
@@ -130,8 +181,16 @@ each request.
 Flow: enter the company code (`acme` or `acme/<unit>`). Then sign in with one
 of the methods the tenant offers. The screens follow the server's
 `next.action` (second factor, password change, RADIUS challenge, account
-choice). After sign-in the gateway table loads. All network calls run on a
-background worker thread, so the window never blocks.
+choice). After sign-in the gateway table loads. Pick a gateway, the mode
+(Split/Full) and the transport (gateway default/UDP/TCP/Auto), then
+Connect. The VPN panel shows the state, the address, MTU, transport, bytes
+and packets each way, handshake age and report counts, and offers
+Disconnect. If the gateway answers 3002, an OTP field appears. All network
+calls run on a background worker thread, so the window never blocks; the
+status panel reads a thread-safe snapshot and refreshes every second.
+
+The TUI offers Connect / Live status / Disconnect after sign-in, with the
+same choices.
 
 ## Tests
 
@@ -156,14 +215,45 @@ background worker thread, so the window never blocks.
   events, the mock transport and the real worker thread. Set
   `FL_UI_SNAPSHOT_DIR` to get PNGs of every screen.
 - `no_sysinfo`
+- `wg`: identifiers; X25519, ChaCha20-Poly1305, HChaCha20 (draft-xchacha
+  vector), XChaCha20-Poly1305; two C endpoints handshaking (CorpLink and
+  stock identifiers, with and without PSK); data both ways, keepalive,
+  replay, tampering, replayed initiation, bad MAC1, identifier and PSK
+  mismatch; timers; 0x81 ping codec.
+- `wg_vectors_ref`: `tests/ref/wg_ref.py` recomputes the handshake
+  messages, transport keys, data/keepalive packets, a cookie reply and a
+  MAC2-carrying initiation with its own pure-Python X25519, ChaCha20,
+  Poly1305 and HChaCha20 (each checked first against the `openssl` CLI) and
+  compares them byte for byte with the C output (17 vectors).
+- `framing`: LE u32 framing, byte-at-a-time reassembly, bad lengths, the
+  framed and datagram transports over socketpairs.
+- `wgdev`: the data-plane thread with a socketpair TUN and an in-test
+  gateway over UDP, TCP and AUTO (silent UDP, switch to TCP).
+- `vpnapi`: `/vpn/conn` URL, query, body, headers and `Sign` (mask 542,
+  MAC recomputed from the wire); response parsing; `/vpn/report`.
+- `net`: `/proc/net/route` parsing, route/mask normalising, split/full
+  plans, the exact `ip` command lines (recorded, not run), reverse
+  teardown, rollback on failure.
+- `dns`: QNAME parsing, domain matching, resolv.conf install/restore
+  (file and symlink), the proxy routing to two fake upstreams.
+- `vpn`: full `fl_vpn` connect (1010 retry) -> TUN traffic -> periodic
+  reports -> disconnect (type 101, routes and resolv.conf restored), the 3002
+  path, and the privilege refusal.
+- `ui_headless` also connects and disconnects through the window's worker.
+
+What is **not** tested here: a real TUN device, real `ip` commands, binding
+port 53, the real `/etc/resolv.conf`, real UDP/TCP sockets to a gateway, and
+anything against a live CorpLink gateway. The sandbox has no root.
 
 ## Layout
 
 ```
 src/core/      fl_spoof.h fl_util fl_crypto fl_http fl_http_curl fl_config fl_api fl_login
+               fl_wg_crypto fl_wg_noise fl_wg_transport fl_wg_dev (WireGuard)
+               fl_netcfg (TUN/routes) fl_dns (proxy, resolv.conf) fl_vpn_api fl_vpn (session)
 src/ui_cui/    fl_ui (screens), fl_worker (thread), main.c (window)
 src/ui_tui/    main.c (optional terminal UI)
-tests/         unit tests, mock transport, headless UI test, ref/kat_ref.py, check_no_sysinfo.sh
+tests/         unit tests, mock transport, headless UI test, ref/kat_ref.py, ref/wg_ref.py, check_no_sysinfo.sh
 third_party/   cJSON 1.7.18 (MIT)
 cmake/         zig toolchain file
 ```
@@ -182,3 +272,22 @@ cmake/         zig toolchain file
    are sent on every call now, as the daemon does.
 6. Does an unsigned EULA (`/api/v2/agreement/signlist`) block API use?
 7. The response schema of `/api/v1/login*` beyond `data.next`.
+
+VPN (F2), only a live gateway can settle these:
+
+8. Does a real gateway complete the handshake with this client (identifier,
+   PSK, MAC1)? Is `protocol_version` always `"v2"`?
+9. The `mode` strings in `/vpn/conn` and `/vpn/report` (`Split`/`Full` is
+   inferred), and whether `not_auto`/`export_id` are required.
+10. `ip_mask` format (dotted or prefix; both handled) and whether `ipv6`
+    carries a prefix length.
+11. `protocol_mode` semantics (0 UDP, 1 TCP, 2 both is the daemon's reading).
+    Does TCP use the same `vpn_port`?
+12. Does the node TLS certificate chain to the tenant CA (FL_TLS_NODE
+    verifies the peer but not the host name)? `insecure_nodes` is the
+    opt-in escape hatch.
+13. Does the gateway answer 0x81 detect pings, and does it require any
+    of the vendor's extras (MTU probing, detect pings) before forwarding?
+14. Do servers drop peers that miss type-100 reports? What is `sign_token`
+    for?
+15. The default MTU and the `advmss` arithmetic.

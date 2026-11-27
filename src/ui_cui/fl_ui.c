@@ -5,13 +5,43 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 /* ------------------------------------------------------------ worker jobs */
+
+static int vpn_job(fl_ui_state *s) {
+    if (s->job == FL_JOB_VPN_DISCONNECT) { fl_vpn_disconnect(&s->tunnel); return FL_OK; }
+    /* FL_JOB_VPN_CONNECT */
+    if (s->conn_index < 0 || s->conn_index >= s->vpn.count) return FL_ERR_STATE;
+    fl_vpn_opts o;
+    if (s->test_opts) o = *s->test_opts;
+    else fl_vpn_opts_init(&o);
+    o.full = s->mode_idx == 1;
+    o.protocol = s->proto_idx == 1 ? FL_WG_PROTO_UDP : s->proto_idx == 2 ? FL_WG_PROTO_TCP
+               : s->proto_idx == 3 ? FL_WG_PROTO_AUTO : -1;
+    o.otp = s->job_b[0] ? s->job_b : NULL;
+    o.not_auto = 1;
+    return fl_vpn_connect(&s->tunnel, &s->vpn.nodes[s->conn_index], &o) == 0 ? FL_OK : FL_ERR_STATE;
+}
 
 static void run_job(void *p) {
     fl_ui_state *s = p;
     fl_login *l = &s->login;
     int rc = FL_OK;
+    if (s->job == FL_JOB_VPN_CONNECT || s->job == FL_JOB_VPN_DISCONNECT) {
+        /* fl_vpn takes the client lock itself around its HTTP calls */
+        rc = vpn_job(s);
+        fl_secure_zero(s->job_b, sizeof s->job_b);
+        s->job_rc = rc;
+        return;
+    }
+    /* every other job shares the fl_client with the /vpn/report thread */
+    if (s->tunnel_ok) fl_vpn_lock_client(&s->tunnel);
+    if (s->job == FL_JOB_LOGOUT && s->tunnel_ok) {
+        fl_vpn_unlock_client(&s->tunnel);
+        fl_vpn_disconnect(&s->tunnel);          /* sign-out ends the tunnel first */
+        fl_vpn_lock_client(&s->tunnel);
+    }
     switch (s->job) {
     case FL_JOB_COMPANY:     rc = fl_login_set_company(l, s->job_a); break;
     case FL_JOB_START:       rc = fl_login_start(l); break;
@@ -39,8 +69,11 @@ static void run_job(void *p) {
         fl_resp_free(&r);
         break;
     }
+    case FL_JOB_VPN_CONNECT:
+    case FL_JOB_VPN_DISCONNECT:
     case FL_JOB_NONE: break;
     }
+    if (s->tunnel_ok) fl_vpn_unlock_client(&s->tunnel);
     /* secrets never outlive the job */
     fl_secure_zero(s->job_b, sizeof s->job_b);
     s->job_rc = rc;
@@ -61,13 +94,18 @@ static int submit(fl_ui_state *s, fl_job_kind k) {
     if (!s->worker_ok) return -1;
     s->job = k;
     if (fl_worker_submit(&s->worker, run_job, s)) return -1;
-    fl_strlcpy(s->status, "Working…", sizeof s->status);
+    /* VPN jobs report through the tunnel panel; keep the login status line */
+    if (k != FL_JOB_VPN_CONNECT && k != FL_JOB_VPN_DISCONNECT) fl_strlcpy(s->status, "Working…", sizeof s->status);
     return 0;
 }
 
 static void after_job(fl_ui_state *s) {
     fl_job_kind k = s->job;
     s->job = FL_JOB_NONE;
+    if (k == FL_JOB_VPN_CONNECT || k == FL_JOB_VPN_DISCONNECT) {
+        fl_secure_zero(s->in_otp, sizeof s->in_otp);
+        return;   /* the tunnel panel reports the outcome; keep the login status line */
+    }
     if (s->login.step == FL_STEP_DONE && (k != FL_JOB_VPN_LIST && k != FL_JOB_LOGOUT)) {
         /* just signed in (or session resumed): load gateways */
         refresh_labels(s);
@@ -92,6 +130,9 @@ int fl_ui_init(fl_ui_state *s, const char *config_path, fl_transport tr, char *e
     if (fl_client_load_sign_secret(&s->client) < 0)
         snprintf(s->warn, sizeof s->warn, "signing secret is malformed (use base64:, hex: or raw text)");
     fl_login_init(&s->login, &s->client);
+    fl_vpn_init(&s->tunnel, &s->client);
+    s->tunnel_ok = 1;
+    s->conn_index = -1;
     s->worker_ok = fl_worker_start(&s->worker) == 0;
     if (s->cfg.company.code) fl_strlcpy(s->in_company, s->cfg.company.code, sizeof s->in_company);
     if (s->cfg.last_account) fl_strlcpy(s->in_account, s->cfg.last_account, sizeof s->in_account);
@@ -102,6 +143,7 @@ int fl_ui_init(fl_ui_state *s, const char *config_path, fl_transport tr, char *e
 
 void fl_ui_shutdown(fl_ui_state *s) {
     fl_worker_stop(&s->worker);
+    if (s->tunnel_ok) { fl_vpn_free(&s->tunnel); s->tunnel_ok = 0; }   /* disconnects: restores routes/DNS */
     fl_vpn_list_free(&s->vpn);
     fl_login_free(&s->login);
     fl_client_free(&s->client);
@@ -371,11 +413,92 @@ static void screen_gateways(cui_ctx *ui, fl_ui_state *s) {
             cui_table_cell_text(ui, mode_name(n->mode));
         }
     }
-    cui_row(ui, .gap = 8) {
-        /* Phase F2: WireGuard tunnel (/vpn/conn, /vpn/report, TUN, DNS). */
-        cui_button(ui, "Connect", .variant = CUI_BUTTON_PRIMARY, .icon = CUI_ICON_SHIELD, .disabled = true,
-                   .tooltip = "VPN tunnel arrives in the next phase (F2)");
-        cui_secondary(ui, "Connecting is not available yet.");
+    fl_vpn_status vs;
+    fl_vpn_status_get(&s->tunnel, &vs);
+    int up = vs.state == FL_VPN_CONNECTED || vs.state == FL_VPN_CONNECTING || vs.state == FL_VPN_DISCONNECTING;
+    if (!up) {
+        static const char *const MODES[] = { "Split tunnel", "Full tunnel" };
+        static const char *const PROTOS[] = { "Gateway default", "UDP", "TCP", "Auto" };
+        cui_row(ui, .gap = 8, .width = CUI_FILL) {
+            cui_segmented(ui, "mode", MODES, 2, &s->mode_idx);
+            cui_select(ui, "proto", PROTOS, 4, &s->proto_idx);
+        }
+        if (vs.last_code == FL_CODE_VPN_NEEDS_MFA)
+            cui_input(ui, "otp", s->in_otp, sizeof s->in_otp, .label = "One-time code for the gateway",
+                      .placeholder = "123456");
+        const fl_vpn_node *sel = &s->vpn.nodes[s->vpn_selected];
+        cui_row(ui, .gap = 8) {
+            if (cui_button(ui, "Connect", .variant = CUI_BUTTON_PRIMARY, .icon = CUI_ICON_SHIELD,
+                           .disabled = sel->exclude))
+                fl_ui_connect_selected(s);
+            cui_secondary(ui, "Needs root or CAP_NET_ADMIN (TUN, routes) and CAP_NET_BIND_SERVICE (DNS on :53).");
+        }
+    }
+}
+
+/* ------------------------------------------------------------ tunnel panel */
+
+int fl_ui_connect_selected(fl_ui_state *s) {
+    if (!s->tunnel_ok || s->vpn_selected < 0 || s->vpn_selected >= s->vpn.count) return -1;
+    if (s->worker_ok && fl_worker_busy(&s->worker)) return -1;
+    s->conn_index = s->vpn_selected;
+    fl_strlcpy(s->job_b, s->in_otp, sizeof s->job_b);
+    return submit(s, FL_JOB_VPN_CONNECT);
+}
+
+int fl_ui_disconnect(fl_ui_state *s) {
+    if (!s->tunnel_ok || (s->worker_ok && fl_worker_busy(&s->worker))) return -1;
+    return submit(s, FL_JOB_VPN_DISCONNECT);
+}
+
+void fl_ui_tunnel_summary(const fl_vpn_status *st, char *out, size_t cap) {
+    char up[32], down[32];
+    fl_fmt_bytes(st->wg.tx_bytes, up, sizeof up);
+    fl_fmt_bytes(st->wg.rx_bytes, down, sizeof down);
+    switch (st->state) {
+    case FL_VPN_CONNECTED:
+        snprintf(out, cap, "Connected to %s  ·  %s/%d  ·  %s  ·  up %s / down %s", st->node, st->ip, st->prefix,
+                 st->proto, up, down);
+        break;
+    case FL_VPN_CONNECTING: snprintf(out, cap, "Connecting to %s…", st->node); break;
+    case FL_VPN_DISCONNECTING: snprintf(out, cap, "Disconnecting…"); break;
+    case FL_VPN_ERROR: snprintf(out, cap, "VPN error: %s", st->error); break;
+    case FL_VPN_DISCONNECTED: snprintf(out, cap, "Not connected"); break;
+    }
+}
+
+static void tunnel_panel(cui_ctx *ui, fl_ui_state *s, int busy) {
+    fl_vpn_status st;
+    fl_vpn_status_get(&s->tunnel, &st);
+    if (st.state == FL_VPN_DISCONNECTED && !st.error[0]) return;
+    cui_card(ui, .width = CUI_FILL, .pad = 14, .gap = 8) {
+        cui_row(ui, .gap = 8, .width = CUI_FILL) {
+            cui_heading(ui, "VPN", 3);
+            cui_tone tone = st.state == FL_VPN_CONNECTED ? CUI_TONE_SUCCESS
+                          : st.state == FL_VPN_ERROR ? CUI_TONE_DANGER : CUI_TONE_INFO;
+            cui_badge(ui, fl_vpn_state_str(st.state), .tone = tone, .dot = true);
+            if (st.state == FL_VPN_CONNECTING || st.state == FL_VPN_DISCONNECTING) cui_spinner(ui, 16);
+            cui_spacer(ui);
+            if (st.state == FL_VPN_CONNECTED &&
+                cui_button(ui, "Disconnect", .icon = CUI_ICON_LOG_OUT, .variant = CUI_BUTTON_OUTLINE, .disabled = busy))
+                fl_ui_disconnect(s);
+        }
+        if (st.node[0]) cui_textf(ui, "Gateway: %s", st.node);
+        if (st.state == FL_VPN_CONNECTED) {
+            char up[32], down[32];
+            fl_fmt_bytes(st.wg.tx_bytes, up, sizeof up);
+            fl_fmt_bytes(st.wg.rx_bytes, down, sizeof down);
+            cui_textf(ui, "Address %s/%d%s%s  ·  MTU %d  ·  %s  ·  %s", st.ip, st.prefix, st.ipv6[0] ? "  " : "",
+                      st.ipv6, st.mtu, st.proto, st.full ? "Full tunnel" : "Split tunnel");
+            cui_textf(ui, "Sent %s (%llu packets)  ·  Received %s (%llu packets)", up,
+                      (unsigned long long)st.wg.tx_packets, down, (unsigned long long)st.wg.rx_packets);
+            long long age = st.wg.last_handshake_unix ? (long long)time(NULL) - st.wg.last_handshake_unix : -1;
+            if (age < 0) cui_secondary(ui, "no handshake yet");
+            else cui_textf(ui, "Last handshake %llds ago  ·  status reports %d ok / %d failed", age,
+                                    st.reports_ok, st.reports_failed);
+            if (st.wg.error[0]) cui_secondary(ui, st.wg.error);
+        }
+        if (st.state == FL_VPN_ERROR) cui_alert(ui, st.error, .tone = CUI_TONE_DANGER);
     }
 }
 
@@ -385,6 +508,12 @@ void fl_ui_frame(cui_ctx *ui, fl_ui_state *s) {
     if (s->worker_ok && fl_worker_take_done(&s->worker)) after_job(s);
     int busy = s->worker_ok && fl_worker_busy(&s->worker);
     if (busy) cui_request_wakeup(ui, 0.1f);   /* poll the worker; the loop otherwise sleeps */
+    else if (s->tunnel_ok) {
+        fl_vpn_status vs;
+        fl_vpn_status_get(&s->tunnel, &vs);
+        if (vs.state == FL_VPN_CONNECTED) cui_request_wakeup(ui, 1.0f);   /* live byte counters */
+    }
+    int vpn_job_running = busy && (s->job == FL_JOB_VPN_CONNECT || s->job == FL_JOB_VPN_DISCONNECT);
 
     cui_scroll(ui, .id = "page") {
         cui_column(ui, .pad = 28, .gap = 14, .width = CUI_FILL, .max_width = 720) {
@@ -395,8 +524,11 @@ void fl_ui_frame(cui_ctx *ui, fl_ui_state *s) {
             if (s->tenant_label[0]) cui_secondary(ui, s->tenant_label);
             cui_separator(ui);
 
+            if (s->tunnel_ok) tunnel_panel(ui, s, busy);
             if (!s->worker_ok) {
                 cui_alert(ui, "Could not start the background worker thread.", .tone = CUI_TONE_DANGER);
+            } else if (vpn_job_running) {
+                /* the tunnel panel above shows the progress */
             } else if (busy) {
                 /* the worker owns the core state: draw nothing that reads it */
                 cui_row(ui, .gap = 10) {
