@@ -8,7 +8,12 @@ client v3.2.16 (`SPEC_CLIENT_API.md`, `SPEC_VPN.md`). It contains no
 proprietary code. Phase F1 covers company activation, sign-in, the gateway
 list and sign-out. Phase F2 adds the VPN tunnel: a user-space WireGuard
 implementation with the CorpLink Noise identifier, UDP and WG-over-TCP
-transports, the `utun` TUN device, routes, and a local DNS proxy.
+transports, the `utun` TUN device, routes, and a local DNS proxy. Phase F3
+adds a selectable reported OS (Windows / macOS / Android), the real app's
+screen order (company code -> e-mail + password -> MFA -> VPN home) with the
+login wire details of the user's reference client, a rootless **proxy mode**
+(local SOCKS5/HTTP over a user-space TCP/IP stack), and **chaining** through
+an upstream SOCKS5/HTTP proxy (e.g. v2ray -> FeiLian -> target).
 
 ## Status
 
@@ -32,42 +37,159 @@ transports, the `utun` TUN device, routes, and a local DNS proxy.
 | **F2** DNS proxy on 127.0.0.1:53 (split domains -> `vpn_dns`), `/etc/resolv.conf` rewrite + restore (incl. symlinks) | tested on unprivileged ports / temp files |
 | **F2** `/vpn/report` type 100 every 60 s, type 101 on disconnect | done, tested |
 | **F2** CUI Connect/Disconnect + live status panel; TUI connect/status/disconnect | done; window path tested headless |
+| **F3** Selectable reported OS: Windows (default) / macOS / Android, each a coherent profile (UA, os, os_version, os_release, brand, model, soc, build number, device-name style, query-parameter set); config `spoof.os` + selector on the company-code and login screens; `--os` in the TUI | done; leak test runs for every profile |
+| **F3** Login flow: company code -> e-mail + password (default `account_type` `email`) -> MFA if demanded -> VPN home; wire details from the reference client (no query on 3.2.16 login calls, double envelope, `main` = signed in, `admin-csrf-token`, Origin/Referer, VPN OTP pre-verify, `/vpn/conn` body with `sign_token`) | done, mock-transport tests |
+| **F3** Proxy mode: local SOCKS5 (CONNECT) + HTTP (CONNECT and plain forward) on a configurable port, user-space IPv4 TCP/UDP stack, tunnel DNS for split domains, Split = VPN routes through the tunnel + the rest direct; no root | done; end-to-end test through an in-test WireGuard gateway |
+| **F3** Upstream proxy (`upstream_proxy`, socks5/http, optional auth) for tenant/node HTTPS and the WG-over-TCP transport; UDP/AUTO forced to TCP | done; dialers tested against mock SOCKS5/HTTP proxies |
+| **F3** Proxy mode limits: no IPv6 through the tunnel, no UDP relay (SOCKS5 UDP ASSOCIATE), no IP fragments, no SACK/window scaling/congestion control | not implemented (see "Proxy mode") |
 | Vendor extras: 0x81 detect-ping ranking, MTU probing, server-pushed route/DNS changes, dynamic-domain routes, central DNS, SPA knock, auto-disconnect policies, DNS over TCP | not implemented (packet codec for 0x81 only) |
 
-## Reports as Windows: no real system information is sent
+## Reported OS: selectable, and no real system information is sent
 
-Every request says it comes from a Windows CorpLink 3.2.16 install:
+The client reports a SPOOFED platform. Pick it before signing in (selector
+on the company-code and login screens, `--os` in the TUI, or config
+`"spoof": {"os": "windows" | "macos" | "android"}`; default Windows). Each
+choice is one internally consistent profile (`src/core/fl_config.c`,
+documented in `src/core/fl_spoof.h`):
 
-- User-Agent: `CorpLink/3.2.16 (windows; Windows 10.0.19045; en)`
-- Query parameters on every call: `os=Windows`, `os_version=10.0.19045`,
-  `os_release=Windows 10 Pro`, `brand=LENOVO`, `model=ThinkPad T14 Gen 2`,
-  `soc=x86_64`, `client_source=FeiLian`, `app_version=3.2.16`,
-  `build_number=8362`, `language=en`, `timestamp`
-- `device_id` is 32 random hex characters and `device_name` is a random
-  `DESKTOP-XXXXXXX`. Both are generated once and stored in the config. They
-  go out as cookies.
+| | Windows (default) | macOS | Android |
+|---|---|---|---|
+| User-Agent | `CorpLink/3.2.16 (windows; Windows 10.0.19045; en)` | `CorpLink/3.2.16 (macos; macOS 14.6.1; en)` | `CorpLink/201000 (GooglePixel; Android 10; en)` |
+| `os` / `os_version` | `Windows` / `10.0.19045` | `Mac` / `14.6.1` | `Android` / `10` |
+| `os_release` | `Windows 10 Pro` | `macOS 14.6.1` | (not sent) |
+| `brand` / `model` | `LENOVO` / `ThinkPad T14 Gen 2` | `Apple` / `MacBookPro18,3` | `Google` / `Pixel 4` |
+| `soc` | `x86_64` | `arm64` | (not sent) |
+| `build_number` | `8362` | `8362` | `2008` |
+| query set | daemon set (`app_version brand build_number client_source language model os os_release os_version soc timestamp`) | same | Android set (`… os os_version os_version_patch timestamp`, no `os_release`/`soc`) |
+| `device_name` | random `DESKTOP-XXXXXXX` | random `MacBook-Pro-XXXX` | `Pixel 4` |
 
-All defaults are in `src/core/fl_spoof.h`. You can override any of them
-without rebuilding through the config's `spoof` object (keys: `app_version`,
-`build_number`, `client_source`, `os`, `os_version`, `os_release`, `brand`,
-`model`, `soc`, `language`, `ua_platform`, `ua_os_name`):
+`device_id` is 32 random hex characters, generated once. Switching the
+profile regenerates a generated `device_name` so it matches the platform and
+keeps `device_id`. Every field except `os` (the selector) can still be
+overridden in `spoof` (`app_version`, `build_number`, `client_source`,
+`os_version`, `os_release`, `os_version_patch`, `brand`, `model`, `soc`,
+`language`, `ua_platform`, `ua_os_name`, `ua_app_version`):
 
 ```json
-"spoof": { "os_version": "10.0.22631", "model": "Surface Laptop 5" }
+"spoof": { "os": "windows", "os_version": "10.0.22631", "model": "Surface Laptop 5" }
 ```
 
-The client never reads anything about the real machine. There is no
-`uname`, no `gethostname`, no `/etc/os-release`, no machine-id, no
-DMI/MAC/`ifaddrs`, and no user name. Two tests enforce this:
+Provenance: the Android UA and query set come from the user's reference
+client (github.com/zeroexlive/Vpn, which uses the corplink-go UA and was
+accepted by the user's tenant); `os=Mac` is that client's macOS value. The
+Windows and macOS values are plausible defaults, not observed values; adjust
+them if a tenant rejects them.
+
+The client never reads anything about the real machine: no `uname`, no
+`gethostname`, no `/etc/os-release`, no machine-id, no DMI/MAC/`ifaddrs`,
+no user name, and the real interface MAC (`smac`) is never sent, for any
+profile. (The reference client sends `/etc/machine-id` and the host name as
+device cookies; this client deliberately does not.) Two tests enforce it:
 
 - `no_sysinfo` scans `src/` for those calls.
-- `spoof` runs a full login, gateway list and logout against the mock
-  transport. It checks that every request carries the Windows UA and
-  `os=Windows`, and that the real kernel release, host name, "linux",
-  "aarch64" and distro names appear nowhere in any URL, header or body.
+- `spoof` runs login, MFA send, gateway list and logout against the mock
+  transport **once per profile**. It checks the profile's UA and `os` /
+  `os_version` on every decorated request, the query set per platform, that
+  the other platforms' names never appear, and that the real kernel release,
+  host name, "linux", "aarch64" and distro names appear nowhere in any URL,
+  header or body.
 
-The Windows values are plausible defaults, not values observed from the
-Windows client, which was not analysed. Adjust them if a tenant rejects them.
+## Login flow (F3) and the user's reference client
+
+Screen order, as in the real app: **company code** (with the reported-OS
+selector) -> **e-mail + password** (the tenant's other methods - LDAP,
+RADIUS, authenticator code, SMS/e-mail code - stay available as tabs) ->
+**MFA** only when the server answers `next.action = 2FA` (plus the other
+server-driven steps) -> **VPN home** (gateway list, VPN/Proxy mode, Connect).
+
+Where the user's reference implementation (github.com/zeroexlive/Vpn,
+tested against a live tenant) and our reverse-engineered spec differed,
+the reference client wins for the login wire details. Each change is marked
+in the code:
+
+| Detail | F1/F2 (spec) | F3 (reference client) |
+|---|---|---|
+| Query on `/api/login/setting`, `/api/v1/login*` | full daemon base set | none |
+| Query on `/api/v1/login/mfa/send|verify`, `/api/mfa/type` | full base set | `os`, `os_version` only |
+| Query on `/api/match` | base set + `language` | `language=en` only |
+| Default `account_type` | `userid` | `email` |
+| `data` as a JSON *string* (double envelope) | not handled | parsed |
+| `next.action = "main"` | back to the method chooser | signed in (main layout) |
+| Headers | `csrf-token` | + `admin-csrf-token`, `Origin` / `Referer` = tenant origin, `Accept-Language: en-US` |
+| VPN OTP | only inside `/vpn/conn` after a 3002 | `POST /api/mfa/code/verify {mfa_scene:"vpn",code,code_type:"otp"}` first, then also in `/vpn/conn` |
+| `/vpn/conn` body | `mode, not_auto, export_id, public_key, otp?` | `mode, public_key, otp?, export_id, sign_token, not_auto` (`sign_token` = previous reply's, `""` first) |
+| Android query on node requests | n/a | used by the Android profile |
+| Device cookies | random id + random name | same (the reference client's machine-id/hostname are NOT copied) |
+
+Not taken from the reference client: its experimental "portal refresh"
+calls and the TOTP-secret storage (the user can still type the OTP).
+
+## Proxy mode (F3): no root needed
+
+`vpn_mode: "proxy"` (or "Proxy mode" in the window, `--mode proxy` in the
+TUI) exposes the tunnel as a local proxy instead of a TUN device:
+
+- One port (`proxy_port`, default 1080; `proxy_listen`, default 127.0.0.1)
+  speaks **SOCKS5** (no auth, CONNECT; IPv4, IPv6 and domain targets) and
+  **HTTP** (`CONNECT host:port`, plus plain `GET http://…` forwarding with
+  `Connection: close`).
+- No TUN, no routes, no resolv.conf, no privileges. The WireGuard device
+  writes its packets into a socketpair; a small user-space IPv4 TCP/UDP stack
+  (`fl_netstack`) on the other end owns the tunnel address from `/vpn/conn`.
+- Routing: Full mode sends everything through the tunnel. Split mode sends
+  destinations inside the gateway's routes (and the VPN DNS servers) through
+  the tunnel and opens everything else directly from this host
+  (`proxy_direct: false` sends everything through the tunnel instead).
+- Names: split-domain names (or all names in Full mode / when the gateway
+  sent no split list) are resolved with the VPN DNS **through the tunnel**;
+  others with the system resolver.
+
+Use it with e.g. `curl --socks5-hostname 127.0.0.1:1080 http://intranet/`,
+`curl -x http://127.0.0.1:1080 …`, a browser's SOCKS setting, or
+`ALL_PROXY=socks5h://127.0.0.1:1080`.
+
+What the user-space stack does not do (stubbed / out of scope): IPv6 inside
+the tunnel (IPv6 targets can only go direct), UDP relaying for apps (SOCKS5
+UDP ASSOCIATE answers "command not supported"; only the built-in DNS uses
+UDP), IP fragment reassembly, SACK, window scaling (64 KiB window), timestamps,
+congestion control beyond the peer window, ICMP. Throughput is therefore
+lower than TUN mode on long-latency links. The listener has no
+authentication: keep it on 127.0.0.1.
+
+## Chaining through an upstream proxy (F3)
+
+`upstream_proxy` makes FeiLian's own outbound connections go through another
+proxy, e.g. **v2ray/xray -> FeiLian -> target**:
+
+```json
+"upstream_proxy": "socks5://127.0.0.1:10808"
+```
+
+or `"http://user:pass@127.0.0.1:10809"`, or the object form
+`{"scheme":"socks5","host":"127.0.0.1","port":10808,"username":"u","password":"p"}`
+(also the "Upstream proxy" field on the gateway screen, `--upstream` in the
+TUI; `none` clears it).
+
+- Tenant, discovery and gateway-node HTTPS use it (libcurl; `socks5h`, so
+  names are resolved by the upstream proxy; TLS and certificate pinning stay
+  end to end).
+- The WireGuard **TCP** transport dials the gateway's `vpn_port` through it
+  (SOCKS5 CONNECT or HTTP CONNECT).
+- **UDP cannot be chained**: v2ray/xray SOCKS inbounds usually lack UDP
+  ASSOCIATE for this use and HTTP proxies have no UDP, so with an upstream
+  proxy set the tunnel always uses WG-over-TCP (UDP and Auto are replaced,
+  the status shows "UDP replaced by TCP"). Whether a node configured for UDP
+  also accepts TCP on its `vpn_port` is a live-gateway question.
+
+Typical chain setups:
+
+1. v2ray client with a local SOCKS inbound on 10808, FeiLian in **proxy
+   mode** on 1080 with `upstream_proxy` = `socks5://127.0.0.1:10808`. Apps
+   use 127.0.0.1:1080; FeiLian's traffic to the tenant and gateway leaves
+   through v2ray. No root anywhere.
+2. Same, FeiLian in **TUN mode**: use Split mode, or exclude v2ray's own
+   server address from the tunnel, otherwise a Full tunnel would route
+   v2ray's outbound connection into FeiLian and loop.
 
 ## Signing secret
 
@@ -168,8 +290,24 @@ closing the window, disconnect cleanly.
 
 ```sh
 corplink-cui [--config <path>]     # window
-corplink-tui [--config <path>]     # terminal (optional build)
+corplink-tui [--config <path>] [--os windows|macos|android] [--mode tun|proxy]
+             [--proxy-port N] [--proxy-listen IP] [--upstream URL|none]   # terminal (optional build)
 ```
+
+Options given to the TUI are saved to the config. The window has the same
+controls (OS selector on the company/login screens; VPN/Proxy mode, proxy
+port and upstream proxy on the gateway screen; saved when you press Connect).
+
+Each mode:
+
+- **VPN mode (TUN)**: run as root (`sudo corplink-cui` / `sudo corplink-tui
+  --mode tun`), pick a gateway, Split/Full, Connect. System routes and DNS
+  point at the tunnel.
+- **Proxy mode**: run as a normal user (`corplink-tui --mode proxy
+  --proxy-port 1080`), Connect, then point apps at `127.0.0.1:1080` (SOCKS5
+  or HTTP).
+- **Chained**: add `--upstream socks5://127.0.0.1:10808` (v2ray's local
+  SOCKS) to either mode.
 
 The config lives at `$XDG_CONFIG_HOME/corplink-c/config.json` (default
 `~/.config/corplink-c/config.json`). Its directory is created 0700 and the
@@ -178,8 +316,9 @@ the `spoof` overrides, the signing rules, the optional `sign_secret` and the
 session cookies. Passwords are never stored. They are wiped from memory after
 each request.
 
-Flow: enter the company code (`acme` or `acme/<unit>`). Then sign in with one
-of the methods the tenant offers. The screens follow the server's
+Flow: choose the OS to report and enter the company code (`acme` or
+`acme/<unit>`). Then sign in with e-mail and password (or another method the
+tenant offers). The screens follow the server's
 `next.action` (second factor, password change, RADIUS challenge, account
 choice). After sign-in the gateway table loads. Pick a gateway, the mode
 (Split/Full) and the transport (gateway default/UDP/TCP/Auto), then
@@ -239,7 +378,31 @@ same choices.
 - `vpn`: full `fl_vpn` connect (1010 retry) -> TUN traffic -> periodic
   reports -> disconnect (type 101, routes and resolv.conf restored), the 3002
   path, and the privilege refusal.
-- `ui_headless` also connects and disconnects through the window's worker.
+- `ui_headless` also connects and disconnects through the window's worker,
+  and renders the proxy-mode controls and the OS selector.
+- `f3login` (F3): the e-mail flow against the mock: `/api/match?language=en`,
+  login calls without query, double-envelope 2FA reply, MFA calls with only
+  `os`/`os_version`, `main` = signed in, `admin-csrf-token` + Origin/Referer,
+  the VPN OTP pre-verify, LDAP still available, the upstream proxy handed to
+  the transport (and a malformed one refusing to send directly), config round
+  trip of the F3 keys.
+- `upstream` (F3): URL parsing; SOCKS5 CONNECT against a mock SOCKS5 proxy
+  (domain + IPv4, no-auth and RFC 1929 user/pass, wrong password, refused
+  CONNECT, proxy down); HTTP CONNECT with Basic auth against a mock HTTP
+  proxy (and a 407); the WG-over-TCP transport through the SOCKS5 proxy with
+  framing intact and the host name resolved by the proxy.
+- `netstack` (F3): checksums, CIDR matching, DNS query/answer helpers, the
+  routing decision, and TCP against an in-test server: handshake, data queued
+  before the handshake, echo, retransmission after a lost segment, a 20 KB
+  segmented transfer, FIN/TIME_WAIT, refused, RST for unknown segments, bad
+  checksums, SYN give-up.
+- `proxymode` (F3): `fl_vpn_connect` in proxy mode through an in-test
+  WireGuard gateway that runs a fake TCP server and DNS: SOCKS5 to an IP and
+  to a split-domain name (tunnel DNS), HTTP CONNECT, plain HTTP forwarding,
+  a direct connection outside the routes, UDP ASSOCIATE refused; no `ip`
+  command is ever run and no privilege check applies; VPN OTP pre-verify and
+  `sign_token`; then a second connect with `upstream_proxy` set that must ask
+  for the TCP transport.
 
 What is **not** tested here: a real TUN device, real `ip` commands, binding
 port 53, the real `/etc/resolv.conf`, real UDP/TCP sockets to a gateway, and
@@ -251,6 +414,8 @@ anything against a live CorpLink gateway. The sandbox has no root.
 src/core/      fl_spoof.h fl_util fl_crypto fl_http fl_http_curl fl_config fl_api fl_login
                fl_wg_crypto fl_wg_noise fl_wg_transport fl_wg_dev (WireGuard)
                fl_netcfg (TUN/routes) fl_dns (proxy, resolv.conf) fl_vpn_api fl_vpn (session)
+               fl_upstream (SOCKS5/HTTP CONNECT dialer) fl_netstack (user-space TCP/IP)
+               fl_proxy (local SOCKS5/HTTP proxy mode)
 src/ui_cui/    fl_ui (screens), fl_worker (thread), main.c (window)
 src/ui_tui/    main.c (optional terminal UI)
 tests/         unit tests, mock transport, headless UI test, ref/kat_ref.py, ref/wg_ref.py, check_no_sysinfo.sh
@@ -268,8 +433,10 @@ cmake/         zig toolchain file
    tenant CA?
 4. The RADIUS challenge form fields (`code` is a guess) and the password-reset
    form fields.
-5. Are the base query parameters expected on the login and user APIs too? They
-   are sent on every call now, as the daemon does.
+5. Base query parameters: F3 follows the reference client (none on the
+   3.2.16 login calls, `os`/`os_version` on MFA calls, the full set elsewhere).
+   Do VPN-list/logout/info endpoints need them, and does the gateway check the
+   query set against the reported OS?
 6. Does an unsigned EULA (`/api/v2/agreement/signlist`) block API use?
 7. The response schema of `/api/v1/login*` beyond `data.next`.
 
@@ -291,3 +458,17 @@ VPN (F2), only a live gateway can settle these:
 14. Do servers drop peers that miss type-100 reports? What is `sign_token`
     for?
 15. The default MTU and the `advmss` arithmetic.
+
+F3, also for a live tenant/gateway:
+
+16. Does the tenant accept each reported OS (Windows / macOS / Android)
+    with these values, and does it pick different login methods or
+    policies per OS? `os=Mac` vs `macOS`/`darwin` is unconfirmed.
+17. Does the double envelope (`data` as a string) appear on other endpoints
+    than login, and is `/api/mfa/code/verify` always required before
+    `/vpn/conn` when the gateway asks for an OTP?
+18. Does a node configured for UDP accept WG-over-TCP on its `vpn_port`
+    (needed whenever an upstream proxy is set)? Which TCP port otherwise?
+19. Does the gateway check `sign_token` across reconnects?
+20. Proxy-mode throughput and behaviour with the gateway's MTU (MSS is
+    MTU - 40; no fragments are sent).

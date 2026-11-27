@@ -1,11 +1,14 @@
 /* fl_ui.c - CUI screens. See fl_ui.h. */
 #include "fl_ui.h"
+#include "fl_spoof.h"
 #include "fl_util.h"
 
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+
+static void prefer_email(fl_ui_state *s);
 
 /* ------------------------------------------------------------ worker jobs */
 
@@ -21,6 +24,10 @@ static int vpn_job(fl_ui_state *s) {
                : s->proto_idx == 3 ? FL_WG_PROTO_AUTO : -1;
     o.otp = s->job_b[0] ? s->job_b : NULL;
     o.not_auto = 1;
+    o.mode = s->cfg.vpn_mode;
+    o.proxy_listen = s->cfg.proxy_listen;
+    if (!s->test_opts) o.proxy_port = s->cfg.proxy_port;
+    o.proxy_direct = s->cfg.proxy_direct;
     return fl_vpn_connect(&s->tunnel, &s->vpn.nodes[s->conn_index], &o) == 0 ? FL_OK : FL_ERR_STATE;
 }
 
@@ -113,6 +120,7 @@ static void after_job(fl_ui_state *s) {
         submit(s, FL_JOB_VPN_LIST);
         return;
     }
+    if (k == FL_JOB_COMPANY || k == FL_JOB_START) prefer_email(s);
     if (k == FL_JOB_VPN_LIST) s->vpn_loaded = 1;
     if (k == FL_JOB_LOGOUT) { fl_vpn_list_free(&s->vpn); s->vpn_loaded = 0; }
     refresh_labels(s);
@@ -136,6 +144,10 @@ int fl_ui_init(fl_ui_state *s, const char *config_path, fl_transport tr, char *e
     s->worker_ok = fl_worker_start(&s->worker) == 0;
     if (s->cfg.company.code) fl_strlcpy(s->in_company, s->cfg.company.code, sizeof s->in_company);
     if (s->cfg.last_account) fl_strlcpy(s->in_account, s->cfg.last_account, sizeof s->in_account);
+    s->os_idx = fl_config_os(&s->cfg);
+    s->vmode_idx = s->cfg.vpn_mode == FL_MODE_PROXY ? 1 : 0;
+    snprintf(s->in_proxy_port, sizeof s->in_proxy_port, "%d", s->cfg.proxy_port);
+    if (s->cfg.upstream_proxy) fl_strlcpy(s->in_upstream, s->cfg.upstream_proxy, sizeof s->in_upstream);
     refresh_labels(s);
     if (s->cfg.company.domain) submit(s, FL_JOB_START);
     return 0;
@@ -149,6 +161,7 @@ void fl_ui_shutdown(fl_ui_state *s) {
     fl_client_free(&s->client);
     fl_secure_zero(s->in_secret, sizeof s->in_secret);
     fl_secure_zero(s->in_secret2, sizeof s->in_secret2);
+    fl_secure_zero(s->in_upstream, sizeof s->in_upstream);
     fl_config_free(&s->cfg);
 }
 
@@ -171,9 +184,28 @@ static void status_line(cui_ctx *ui, fl_ui_state *s) {
 
 /* ------------------------------------------------------------ screens */
 
+static const char *const OS_LABELS[FL_OS_COUNT] = { "Windows", "macOS", "Android" };
+
+/* reported-OS selector (spoofed identity; never the real system) */
+static void os_selector(cui_ctx *ui, fl_ui_state *s) {
+    int before = s->os_idx;
+    cui_row(ui, .gap = 8) {
+        cui_label(ui, "Report this device as");
+        cui_segmented(ui, "os", OS_LABELS, FL_OS_COUNT, &s->os_idx);
+    }
+    if (s->os_idx != before) {
+        if (s->os_idx < 0 || s->os_idx >= FL_OS_COUNT) s->os_idx = FL_OS_WINDOWS;
+        if (fl_config_set_os(&s->cfg, s->os_idx) && s->cfg.path) {
+            char err[128];
+            fl_config_save(&s->cfg, err, sizeof err);
+        }
+    }
+}
+
 static void screen_company(cui_ctx *ui, fl_ui_state *s) {
     cui_heading(ui, "Enter your company code", 2);
     cui_secondary(ui, "Your administrator gives you a company code (optionally code/unit).");
+    os_selector(ui, s);
     int f = cui_input(ui, "company", s->in_company, sizeof s->in_company, .label = "Company code",
                       .placeholder = "e.g. acme", .autofocus = true);
     bool go = cui_button(ui, "Continue", .variant = CUI_BUTTON_PRIMARY, .disabled = !s->in_company[0]);
@@ -200,9 +232,16 @@ static int visible_methods(const fl_login *l, method_tab *out) {
 
 static const char *account_type_of(fl_ui_state *s) {
     const fl_login *l = &s->login;
-    if (l->account_type_count <= 0) return "userid";
+    if (l->account_type_count <= 0) return "email";   /* primary path: e-mail + password */
     if (s->account_type_idx >= l->account_type_count) s->account_type_idx = 0;
     return l->account_types[s->account_type_idx];
+}
+
+/* default the account-type picker to e-mail when the tenant offers it */
+static void prefer_email(fl_ui_state *s) {
+    const fl_login *l = &s->login;
+    for (int i = 0; i < l->account_type_count; i++)
+        if (!strcmp(l->account_types[i], "email")) { s->account_type_idx = i; return; }
 }
 
 static void screen_choose(cui_ctx *ui, fl_ui_state *s) {
@@ -214,6 +253,7 @@ static void screen_choose(cui_ctx *ui, fl_ui_state *s) {
     if (s->method_tab >= n) s->method_tab = 0;
 
     cui_heading(ui, "Sign in", 2);
+    cui_secondary(ui, "Enter your e-mail and password.");
     if (n > 1) cui_segmented(ui, "methods", labels, n, &s->method_tab, .full_width = true);
     fl_login_method m = n ? tabs[s->method_tab].m : FL_METHOD_PASSWORD;
 
@@ -228,6 +268,7 @@ static void screen_choose(cui_ctx *ui, fl_ui_state *s) {
                    &s->account_type_idx, .label = "Account type");
 
     const char *acc_label = m == FL_METHOD_SMS ? "Mobile number" : m == FL_METHOD_EMAIL ? "E-mail" : "Account";
+    if ((m == FL_METHOD_PASSWORD || m == FL_METHOD_OTP) && !strcmp(account_type_of(s), "email")) acc_label = "E-mail";
     int fa = cui_input(ui, "account", s->in_account, sizeof s->in_account, .label = acc_label, .autofocus = true);
     (void)fa;
 
@@ -419,10 +460,17 @@ static void screen_gateways(cui_ctx *ui, fl_ui_state *s) {
     if (!up) {
         static const char *const MODES[] = { "Split tunnel", "Full tunnel" };
         static const char *const PROTOS[] = { "Gateway default", "UDP", "TCP", "Auto" };
+        static const char *const VMODES[] = { "VPN mode (TUN)", "Proxy mode (SOCKS5/HTTP)" };
+        cui_segmented(ui, "vmode", VMODES, 2, &s->vmode_idx, .full_width = true);
         cui_row(ui, .gap = 8, .width = CUI_FILL) {
             cui_segmented(ui, "mode", MODES, 2, &s->mode_idx);
             cui_select(ui, "proto", PROTOS, 4, &s->proto_idx);
         }
+        if (s->vmode_idx == 1)
+            cui_input(ui, "pport", s->in_proxy_port, sizeof s->in_proxy_port, .label = "Local proxy port",
+                      .placeholder = "1080");
+        cui_input(ui, "upstream", s->in_upstream, sizeof s->in_upstream,
+                  .label = "Upstream proxy (optional, for chaining)", .placeholder = "socks5://127.0.0.1:10808");
         if (vs.last_code == FL_CODE_VPN_NEEDS_MFA)
             cui_input(ui, "otp", s->in_otp, sizeof s->in_otp, .label = "One-time code for the gateway",
                       .placeholder = "123456");
@@ -431,7 +479,8 @@ static void screen_gateways(cui_ctx *ui, fl_ui_state *s) {
             if (cui_button(ui, "Connect", .variant = CUI_BUTTON_PRIMARY, .icon = CUI_ICON_SHIELD,
                            .disabled = sel->exclude))
                 fl_ui_connect_selected(s);
-            cui_secondary(ui, "Needs root or CAP_NET_ADMIN (TUN, routes) and CAP_NET_BIND_SERVICE (DNS on :53).");
+            if (s->vmode_idx == 1) cui_secondary(ui, "No root needed: apps use the local SOCKS5/HTTP proxy.");
+            else cui_secondary(ui, "Needs root or CAP_NET_ADMIN (TUN, routes) and CAP_NET_BIND_SERVICE (DNS on :53).");
         }
     }
 }
@@ -442,6 +491,19 @@ int fl_ui_connect_selected(fl_ui_state *s) {
     if (!s->tunnel_ok || s->vpn_selected < 0 || s->vpn_selected >= s->vpn.count) return -1;
     if (s->worker_ok && fl_worker_busy(&s->worker)) return -1;
     s->conn_index = s->vpn_selected;
+    /* F3 settings from the screen -> config (saved) */
+    s->cfg.vpn_mode = s->vmode_idx == 1 ? FL_MODE_PROXY : FL_MODE_TUN;
+    int port = atoi(s->in_proxy_port);
+    if (port > 0 && port <= 65535) s->cfg.proxy_port = port;
+    snprintf(s->in_proxy_port, sizeof s->in_proxy_port, "%d", s->cfg.proxy_port);
+    char *u = fl_strdup(s->in_upstream);
+    if (u) fl_trim_inplace(u);
+    fl_set_str(&s->cfg.upstream_proxy, (u && *u) ? u : NULL);
+    if (u) { fl_secure_zero(u, strlen(u)); free(u); }
+    if (s->cfg.path) {
+        char err[128];
+        fl_config_save(&s->cfg, err, sizeof err);
+    }
     fl_strlcpy(s->job_b, s->in_otp, sizeof s->job_b);
     return submit(s, FL_JOB_VPN_CONNECT);
 }
@@ -457,8 +519,12 @@ void fl_ui_tunnel_summary(const fl_vpn_status *st, char *out, size_t cap) {
     fl_fmt_bytes(st->wg.rx_bytes, down, sizeof down);
     switch (st->state) {
     case FL_VPN_CONNECTED:
-        snprintf(out, cap, "Connected to %s  ·  %s/%d  ·  %s  ·  up %s / down %s", st->node, st->ip, st->prefix,
-                 st->proto, up, down);
+        if (st->mode == FL_MODE_PROXY)
+            snprintf(out, cap, "Connected to %s  ·  %s/%d  ·  %s  ·  proxy %s:%d  ·  up %s / down %s", st->node,
+                     st->ip, st->prefix, st->proto, st->proxy_listen, st->proxy_port, up, down);
+        else
+            snprintf(out, cap, "Connected to %s  ·  %s/%d  ·  %s  ·  up %s / down %s", st->node, st->ip, st->prefix,
+                     st->proto, up, down);
         break;
     case FL_VPN_CONNECTING: snprintf(out, cap, "Connecting to %s…", st->node); break;
     case FL_VPN_DISCONNECTING: snprintf(out, cap, "Disconnecting…"); break;
@@ -490,6 +556,13 @@ static void tunnel_panel(cui_ctx *ui, fl_ui_state *s, int busy) {
             fl_fmt_bytes(st.wg.rx_bytes, down, sizeof down);
             cui_textf(ui, "Address %s/%d%s%s  ·  MTU %d  ·  %s  ·  %s", st.ip, st.prefix, st.ipv6[0] ? "  " : "",
                       st.ipv6, st.mtu, st.proto, st.full ? "Full tunnel" : "Split tunnel");
+            if (st.mode == FL_MODE_PROXY)
+                cui_textf(ui, "Proxy mode: SOCKS5/HTTP on %s:%d  ·  %d open  ·  %llu via tunnel / %llu direct",
+                          st.proxy_listen, st.proxy_port, st.proxy.active,
+                          (unsigned long long)st.proxy.conns_tunnel, (unsigned long long)st.proxy.conns_direct);
+            else cui_secondary(ui, "VPN mode: system routes and DNS point at the tunnel");
+            if (strcmp(st.upstream, "direct"))
+                cui_textf(ui, "Via upstream proxy %s%s", st.upstream, st.forced_tcp ? " (UDP replaced by TCP)" : "");
             cui_textf(ui, "Sent %s (%llu packets)  ·  Received %s (%llu packets)", up,
                       (unsigned long long)st.wg.tx_packets, down, (unsigned long long)st.wg.rx_packets);
             long long age = st.wg.last_handshake_unix ? (long long)time(NULL) - st.wg.last_handshake_unix : -1;
@@ -519,7 +592,9 @@ void fl_ui_frame(cui_ctx *ui, fl_ui_state *s) {
         cui_column(ui, .pad = 28, .gap = 14, .width = CUI_FILL, .max_width = 720) {
             cui_row(ui, .gap = 10, .width = CUI_FILL) {
                 cui_heading(ui, "CorpLink", 1);
-                cui_badge(ui, "reports as Windows", .tone = CUI_TONE_INFO, .dot = true);
+                char rep[40];
+                snprintf(rep, sizeof rep, "reports as %s", OS_LABELS[fl_config_os(&s->cfg)]);
+                cui_badge(ui, rep, .tone = CUI_TONE_INFO, .dot = true);
             }
             if (s->tenant_label[0]) cui_secondary(ui, s->tenant_label);
             cui_separator(ui);
@@ -549,6 +624,7 @@ void fl_ui_frame(cui_ctx *ui, fl_ui_state *s) {
                 case FL_STEP_ERROR:           screen_error(ui, s); break;
                 case FL_STEP_DONE:            screen_gateways(ui, s); break;
                 }
+                if (s->login.step == FL_STEP_CHOOSE) os_selector(ui, s);
                 if (s->login.step != FL_STEP_NEED_COMPANY && s->login.step != FL_STEP_DONE) {
                     if (cui_link(ui, "Use a different company")) s->login.step = FL_STEP_NEED_COMPANY;
                 }

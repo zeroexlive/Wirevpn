@@ -3,10 +3,15 @@
  * synchronously; the VPN connect runs on a background thread while a live
  * status line is shown. Ctrl-C / SIGTERM end the tunnel cleanly (routes and
  * /etc/resolv.conf restored) before exiting.
- *   corplink-tui [--config <path>]
- * A real connect needs root or CAP_NET_ADMIN + CAP_NET_BIND_SERVICE. */
+ *   corplink-tui [--config <path>] [--os windows|macos|android]
+ *                [--mode tun|proxy] [--proxy-port N] [--proxy-listen IP]
+ *                [--upstream socks5://host:port | http://host:port | none]
+ * Options given on the command line are saved to the config.
+ * A TUN-mode connect needs root or CAP_NET_ADMIN + CAP_NET_BIND_SERVICE;
+ * proxy mode needs no privileges. */
 #include "fl_api.h"
 #include "fl_login.h"
+#include "fl_spoof.h"
 #include "fl_util.h"
 #include "fl_vpn.h"
 
@@ -115,8 +120,15 @@ static void print_status(fl_vpn *v, int newline) {
         char up[32], down[32];
         fl_fmt_bytes(st.wg.tx_bytes, up, sizeof up);
         fl_fmt_bytes(st.wg.rx_bytes, down, sizeof down);
-        snprintf(line, sizeof line, GRN "connected" RST " %s  %s/%d  %s  MTU %d  up %s  down %s  reports %d/%d",
-                 st.node, st.ip, st.prefix, st.proto, st.mtu, up, down, st.reports_ok, st.reports_ok + st.reports_failed);
+        if (st.mode == FL_MODE_PROXY)
+            snprintf(line, sizeof line,
+                     GRN "connected" RST " %s  %s/%d  %s  proxy %s:%d (%d open)  up %s  down %s  reports %d/%d",
+                     st.node, st.ip, st.prefix, st.proto, st.proxy_listen, st.proxy_port, st.proxy.active, up, down,
+                     st.reports_ok, st.reports_ok + st.reports_failed);
+        else
+            snprintf(line, sizeof line, GRN "connected" RST " %s  %s/%d  %s  MTU %d  up %s  down %s  reports %d/%d",
+                     st.node, st.ip, st.prefix, st.proto, st.mtu, up, down, st.reports_ok,
+                     st.reports_ok + st.reports_failed);
         break;
     }
     case FL_VPN_CONNECTING: snprintf(line, sizeof line, "connecting to %s…", st.node); break;
@@ -151,6 +163,20 @@ static void connect_flow(fl_vpn *v, fl_client *c) {
     int n = vl.count < 64 ? vl.count : 64;
     for (int i = 0; i < n; i++) names[i] = vl.nodes[i].display_name ? vl.nodes[i].display_name : "?";
     int k = choose("Gateway", names, n);
+    static const char *const VMODES[] = { "VPN mode (TUN, needs root)", "Proxy mode (local SOCKS5/HTTP, no root)" };
+    int vm = k >= 0 ? choose("How to expose the tunnel", VMODES, 2) : -1;
+    if (vm < 0) { fl_vpn_list_free(&vl); return; }
+    c->cfg->vpn_mode = vm == 1 ? FL_MODE_PROXY : FL_MODE_TUN;
+    if (vm == 1) {
+        char pb[16];
+        char prompt[64];
+        snprintf(prompt, sizeof prompt, "Local proxy port [%d]", c->cfg->proxy_port);
+        if (ask(prompt, pb, sizeof pb, 0) == 0 && pb[0]) {
+            int pp = atoi(pb);
+            if (pp > 0 && pp <= 65535) c->cfg->proxy_port = pp;
+        }
+    }
+    if (c->cfg->path) { char e[128]; fl_config_save(c->cfg, e, sizeof e); }
     static const char *const MODES[] = { "Split tunnel", "Full tunnel" };
     static const char *const PROTOS[] = { "Gateway default", "UDP", "TCP", "Auto" };
     int mode = k >= 0 ? choose("Mode", MODES, 2) : -1;
@@ -162,6 +188,10 @@ static void connect_flow(fl_vpn *v, fl_client *c) {
     j.node = &vl.nodes[k];
     fl_vpn_opts_init(&j.opts);
     j.opts.full = mode == 1;
+    j.opts.mode = c->cfg->vpn_mode;
+    j.opts.proxy_port = c->cfg->proxy_port;
+    j.opts.proxy_listen = c->cfg->proxy_listen;
+    j.opts.proxy_direct = c->cfg->proxy_direct;
     j.opts.protocol = proto == 1 ? FL_WG_PROTO_UDP : proto == 2 ? FL_WG_PROTO_TCP : proto == 3 ? FL_WG_PROTO_AUTO : -1;
     for (int attempt = 0; attempt < 2; attempt++) {
         j.done = 0;
@@ -192,10 +222,20 @@ static void status_loop(fl_vpn *v) {
 }
 
 int main(int argc, char **argv) {
-    const char *cfgpath = NULL;
+    const char *cfgpath = NULL, *a_os = NULL, *a_mode = NULL, *a_port = NULL, *a_listen = NULL, *a_up = NULL;
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--config") && i + 1 < argc) cfgpath = argv[++i];
-        else { fprintf(stderr, "usage: %s [--config <path>]\n", argv[0]); return 2; }
+        else if (!strcmp(argv[i], "--os") && i + 1 < argc) a_os = argv[++i];
+        else if (!strcmp(argv[i], "--mode") && i + 1 < argc) a_mode = argv[++i];
+        else if (!strcmp(argv[i], "--proxy-port") && i + 1 < argc) a_port = argv[++i];
+        else if (!strcmp(argv[i], "--proxy-listen") && i + 1 < argc) a_listen = argv[++i];
+        else if (!strcmp(argv[i], "--upstream") && i + 1 < argc) a_up = argv[++i];
+        else {
+            fprintf(stderr, "usage: %s [--config <path>] [--os windows|macos|android] [--mode tun|proxy]\n"
+                            "          [--proxy-port N] [--proxy-listen IP] [--upstream socks5://h:p|http://h:p|none]\n",
+                    argv[0]);
+            return 2;
+        }
     }
     g_tty = isatty(STDIN_FILENO);
     struct sigaction sa;
@@ -209,7 +249,28 @@ int main(int argc, char **argv) {
     fl_config_init(&cfg);
     char err[256] = "";
     if (fl_config_load(&cfg, cfgpath, err, sizeof err)) { fprintf(stderr, "%s\n", err); return 1; }
-    if (fl_config_ensure_device(&cfg)) fl_config_save(&cfg, err, sizeof err);
+    int dirty = 0;
+    if (a_os) {
+        int known;
+        fl_os_kind k = fl_spoof_os_parse(a_os, &known);
+        if (!known) { fprintf(stderr, "--os: use windows, macos or android\n"); return 2; }
+        fl_config_set_os(&cfg, k);
+        dirty = 1;
+    }
+    if (a_mode) {
+        if (strcmp(a_mode, "tun") && strcmp(a_mode, "proxy")) { fprintf(stderr, "--mode: tun or proxy\n"); return 2; }
+        cfg.vpn_mode = !strcmp(a_mode, "proxy") ? FL_MODE_PROXY : FL_MODE_TUN;
+        dirty = 1;
+    }
+    if (a_port) {
+        int pp = atoi(a_port);
+        if (pp <= 0 || pp > 65535) { fprintf(stderr, "--proxy-port: 1..65535\n"); return 2; }
+        cfg.proxy_port = pp;
+        dirty = 1;
+    }
+    if (a_listen) { fl_set_str(&cfg.proxy_listen, a_listen); dirty = 1; }
+    if (a_up) { fl_set_str(&cfg.upstream_proxy, strcmp(a_up, "none") ? a_up : NULL); dirty = 1; }
+    if (fl_config_ensure_device(&cfg) || dirty) fl_config_save(&cfg, err, sizeof err);
     fl_client c;
     fl_client_init(&c, &cfg, fl_http_curl_transport());
     c.autosave = 1;
@@ -218,7 +279,9 @@ int main(int argc, char **argv) {
     fl_login_init(&l, &c);
     fl_vpn vpn;
     fl_vpn_init(&vpn, &c);
-    printf(BOLD "CorpLink terminal client" RST DIM "  (reports as Windows)" RST "\n");
+    printf(BOLD "CorpLink terminal client" RST DIM "  (reports as %s; %s mode%s%s)" RST "\n",
+           fl_spoof_profile_get((fl_os_kind)fl_config_os(&cfg))->label, fl_vpn_mode_name(cfg.vpn_mode),
+           cfg.upstream_proxy ? "; upstream proxy " : "", cfg.upstream_proxy ? "set" : "");
     if (cfg.company.domain) fl_login_start(&l);
 
     char a[256], b[256], t[64];
@@ -226,10 +289,20 @@ int main(int argc, char **argv) {
         show_msg(&l);
         l.message[0] = 0;
         switch (l.step) {
-        case FL_STEP_NEED_COMPANY:
+        case FL_STEP_NEED_COMPANY: {
+            static const char *const OSES[] = { "Windows", "macOS", "Android" };
+            char prompt[96];
+            snprintf(prompt, sizeof prompt, "Report this device as 1) Windows 2) macOS 3) Android [%s]",
+                     OSES[fl_config_os(&cfg)]);
+            if (ask(prompt, t, sizeof t, 0)) goto out;
+            if (t[0] >= '1' && t[0] <= '3') {
+                fl_config_set_os(&cfg, t[0] - '1');
+                fl_config_save(&cfg, err, sizeof err);
+            }
             if (ask("Company code", a, sizeof a, 0)) goto out;
             fl_login_set_company(&l, a);
             break;
+        }
         case FL_STEP_CHOOSE: {
             const char *names[FL_METHOD_COUNT + 1];
             fl_login_method ms[FL_METHOD_COUNT];
@@ -246,8 +319,17 @@ int main(int argc, char **argv) {
             if (k < 0) break;
             if (k == n) { l.step = FL_STEP_NEED_COMPANY; break; }
             fl_login_method m = ms[k];
-            const char *type = l.account_type_count ? l.account_types[0] : "userid";
-            if (ask(m == FL_METHOD_SMS ? "Mobile" : m == FL_METHOD_EMAIL ? "E-mail" : "Account", a, sizeof a, 0)) goto out;
+            /* primary path: e-mail + password */
+            const char *type = "email";
+            if (l.account_type_count) {
+                type = l.account_types[0];
+                for (int i = 0; i < l.account_type_count; i++)
+                    if (!strcmp(l.account_types[i], "email")) type = "email";
+            }
+            int is_mail = (m == FL_METHOD_PASSWORD || m == FL_METHOD_OTP) && !strcmp(type, "email");
+            if (ask(m == FL_METHOD_SMS ? "Mobile" : (m == FL_METHOD_EMAIL || is_mail) ? "E-mail" : "Account", a,
+                    sizeof a, 0))
+                goto out;
             if (m == FL_METHOD_SMS || m == FL_METHOD_EMAIL) { fl_login_code_send(&l, m, a); break; }
             if (ask(m == FL_METHOD_OTP ? "Authenticator code" : "Password", b, sizeof b, m != FL_METHOD_OTP)) goto out;
             if (m == FL_METHOD_OTP) fl_login_totp(&l, type, a, b);

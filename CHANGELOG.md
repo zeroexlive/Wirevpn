@@ -1,5 +1,37 @@
 # Changelog
 
+## 0.3.0 (unreleased): phase F3
+
+### Added
+- Selectable reported OS: Windows (default), macOS, Android, each a coherent
+  spoof profile (UA, os fields, brand/model/soc, build number, device-name
+  style, query-parameter set). Config `spoof.os`, a selector on the
+  company-code and login screens, `--os` in the TUI. Every field is still
+  overridable. No real system information for any choice; `smac` never sent.
+- Proxy mode (`vpn_mode: "proxy"`): local SOCKS5 + HTTP proxy on a
+  configurable port (`proxy_port`, `proxy_listen`), carried through the
+  WireGuard tunnel by a user-space IPv4 TCP/UDP stack (`fl_netstack`,
+  `fl_proxy`); tunnel DNS for split domains; Split = VPN routes through the
+  tunnel, the rest direct (`proxy_direct`). No root.
+- Upstream proxy / chaining (`upstream_proxy`, socks5/http, optional auth):
+  tenant/node HTTPS through libcurl's proxy, the WG-over-TCP transport
+  through SOCKS5 CONNECT / HTTP CONNECT (`fl_upstream`); UDP and AUTO forced
+  to TCP.
+- `fl_api_vpn_mfa_verify` / `fl_api_vpn_mfa_send` / `fl_api_mfa_types`.
+- Tests: `f3login`, `upstream`, `netstack`, `proxymode`; `spoof` now runs for
+  every profile; `ui_headless` renders the new controls.
+
+### Changed (login wire details from the user's reference client)
+- Screen order: company code -> e-mail + password -> MFA -> VPN home;
+  default `account_type` `email`.
+- No query parameters on 3.2.16 login calls; `os`/`os_version` only on MFA
+  calls; `language` only on `/api/match`.
+- `next.action = "main"` means signed in (was: back to the chooser).
+- Double-envelope replies (`data` as a JSON string) are parsed.
+- `admin-csrf-token`, `Origin`, `Referer` and `Accept-Language` headers.
+- VPN OTP is verified with `/api/mfa/code/verify` before `/vpn/conn`;
+  `/vpn/conn` carries `sign_token`.
+
 ## 0.2.0 (unreleased): phase F2, VPN tunnel
 
 ### Added

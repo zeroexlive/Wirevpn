@@ -5,6 +5,7 @@
 #include "test.h"
 #include "mock_http.h"
 #include "fl_ui.h"
+#include "fl_spoof.h"
 #include "fl_util.h"
 #include "fl_crypto.h"
 #include "fl_wg_crypto.h"
@@ -257,6 +258,28 @@ int main(void) {
     frames(2);
     snapshot("12_disconnected");
     CHECK_INT(mock_pending(&m), 0);
+
+    /* F3: proxy-mode controls and the reported-OS selector render offline */
+    before = m.nreqs;
+    S.vmode_idx = 1;
+    fl_strlcpy(S.in_upstream, "socks5://127.0.0.1:10808", sizeof S.in_upstream);
+    cui_set_viewport(ui, 820, 1100, 1.0f);
+    frames(30);
+    snapshot("13_proxy_mode");
+    cui_set_viewport(ui, 820, 640, 1.0f);
+    CHECK_INT(fl_config_set_os(&S.cfg, FL_OS_ANDROID), 1);
+    S.os_idx = FL_OS_ANDROID;
+    S.login.step = FL_STEP_NEED_COMPANY;
+    frames(30);
+    snapshot("14_company_android");
+    CHECK_STR(S.cfg.device_name, "Pixel 4");
+    S.login.step = FL_STEP_CHOOSE;
+    cui_set_viewport(ui, 820, 800, 1.0f);
+    frames(30);
+    snapshot("15_login_email");
+    cui_set_viewport(ui, 820, 640, 1.0f);
+    CHECK_INT(m.nreqs, before);
+    S.login.step = FL_STEP_DONE;
 
     fl_ui_shutdown(&S);
     g.stop = 1;

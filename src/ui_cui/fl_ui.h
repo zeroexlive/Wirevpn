@@ -1,8 +1,10 @@
 /* fl_ui.h - CUI window front-end screens (immediate mode).
  *
- * Screens follow the login state machine (fl_login.h):
- *   company code -> adaptive login (methods from /api/login/setting) ->
- *   code / MFA / password change / RADIUS / account select -> gateway list.
+ * Screens follow the real app and the login state machine (fl_login.h):
+ *   company code (+ reported-OS selector) -> e-mail + password (other
+ *   tenant methods as tabs) -> MFA when the server demands it (and the
+ *   other server-driven steps) -> VPN home: gateway list, VPN/Proxy mode,
+ *   connect.
  * Every core call runs on the background worker (fl_worker.h); while a job
  * is in flight the UI draws a busy view and touches no shared core state.
  *
@@ -67,6 +69,11 @@ typedef struct fl_ui_state {
     int mode_idx;             /* 0 Split, 1 Full */
     int proto_idx;            /* 0 gateway default, 1 UDP, 2 TCP, 3 Auto */
     char in_otp[32];
+    /* F3 */
+    int os_idx;               /* reported OS: fl_os_kind */
+    int vmode_idx;            /* 0 VPN (TUN), 1 Proxy (local SOCKS5/HTTP) */
+    char in_proxy_port[8];
+    char in_upstream[256];    /* upstream proxy URL (chaining), "" = direct */
     fl_vpn_opts *test_opts;   /* tests: replaces the privileged pieces (NULL in the app) */
 } fl_ui_state;
 
