@@ -3,7 +3,9 @@
  * The server drives the flow: every first- and second-factor call answers
  * with data.next, and the client dispatches on next.action:
  *
- *   main               -> back to the method chooser          (FL_STEP_CHOOSE)
+ *   main               -> signed in, main layout               (FL_STEP_DONE)
+ *                         (F3, per the user's reference client; F1 had
+ *                          read it as "back to the chooser")
  *   2FA                -> second factor, auth_list[]           (FL_STEP_MFA)
  *   ChangeInitPassword -> set a new password (maybe skippable) (FL_STEP_CHANGE_PASSWORD)
  *   ForgetPassword     -> same screen, not skippable           (FL_STEP_CHANGE_PASSWORD)
@@ -100,7 +102,10 @@ int fl_login_set_company(fl_login *l, const char *code);
  * session still answers /api/info/ping). */
 int fl_login_start(fl_login *l);
 
-/* first factor */
+/* first factor. Primary path (as the real app): company code, then
+ * e-mail + password: fl_login_password(l, FL_METHOD_PASSWORD, "email", ...).
+ * account_type NULL -> "email". LDAP / RADIUS / OTP / SMS / e-mail code stay
+ * available. */
 int fl_login_password(fl_login *l, fl_login_method m, const char *account_type, const char *account,
                       const char *password);
 int fl_login_totp(fl_login *l, const char *account_type, const char *account, const char *code);

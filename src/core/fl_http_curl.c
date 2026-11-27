@@ -89,6 +89,17 @@ static int curl_perform(void *user, const fl_http_request *req, fl_http_response
         curl_easy_setopt(c, CURLOPT_SSL_VERIFYHOST, 0L);
     }
     if (req->pinned_key && *req->pinned_key) curl_easy_setopt(c, CURLOPT_PINNEDPUBLICKEY, req->pinned_key);
+    if (req->proxy && *req->proxy) {
+        /* upstream proxy (chaining): socks5h:// = names resolved by the proxy;
+         * http:// = CONNECT tunnel (the TLS session stays end to end) */
+        curl_easy_setopt(c, CURLOPT_PROXY, req->proxy);
+        curl_easy_setopt(c, CURLOPT_HTTPPROXYTUNNEL, 1L);
+        curl_easy_setopt(c, CURLOPT_NOPROXY, "");
+        if (req->proxy_user) {
+            curl_easy_setopt(c, CURLOPT_PROXYUSERNAME, req->proxy_user);
+            curl_easy_setopt(c, CURLOPT_PROXYPASSWORD, req->proxy_pass ? req->proxy_pass : "");
+        }
+    }
 
     CURLcode rc = curl_easy_perform(c);
     int ret = 0;

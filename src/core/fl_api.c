@@ -2,6 +2,7 @@
 #include "fl_api.h"
 #include "fl_crypto.h"
 #include "fl_spoof.h"
+#include "fl_upstream.h"
 #include "fl_util.h"
 
 #include <ctype.h>
@@ -101,7 +102,7 @@ long long fl_client_now(const fl_client *c) {
 
 char *fl_client_user_agent(const fl_config *cfg) {
     fl_buf b = {0};
-    fl_buf_printf(&b, FL_SPOOF_UA_FORMAT, fl_spoof_get(cfg, "app_version"), fl_spoof_get(cfg, "ua_platform"),
+    fl_buf_printf(&b, FL_SPOOF_UA_FORMAT, fl_spoof_get(cfg, "ua_app_version"), fl_spoof_get(cfg, "ua_platform"),
                   fl_spoof_get(cfg, "ua_os_name"), fl_spoof_get(cfg, "os_version"), fl_spoof_get(cfg, "language"));
     return fl_buf_steal(&b);
 }
@@ -112,20 +113,45 @@ static int qcmp(const void *a, const void *b) {
     return strcmp(((const qpair *)a)->k, ((const qpair *)b)->k);
 }
 
-/* Build a query string from base params (if base) + extra, sorted by key
- * (Go url.Values.Encode order). Extra keys override base keys. */
-static char *build_query(const fl_client *c, int base, const fl_kv *extra, int extra_n) {
-    static const char *BASE_KEYS[] = { "app_version", "brand", "build_number", "client_source", "language",
-                                       "model", "os", "os_release", "os_version", "soc" };
+/* Build a query string from the base params of `qs` + extra, sorted by key
+ * (Go url.Values.Encode order). Extra keys override base keys.
+ * Base sets:
+ *   desktop profiles (Windows/macOS): the daemon's getBaseParameters set
+ *     (SPEC_VPN §2.1): app_version brand build_number client_source language
+ *     model os os_release os_version soc timestamp
+ *   Android profile: the Android 3.2.16 HttpsClientUtil set the user's
+ *     reference client sends: app_version brand build_number client_source
+ *     language model os os_version os_version_patch timestamp */
+static char *build_query(const fl_client *c, fl_query_style qs, const fl_kv *extra, int extra_n) {
+    static const char *DESKTOP_KEYS[] = { "app_version", "brand", "build_number", "client_source", "language",
+                                          "model", "os", "os_release", "os_version", "soc" };
+    static const char *ANDROID_KEYS[] = { "app_version", "brand", "build_number", "client_source", "language",
+                                          "model", "os", "os_version", "os_version_patch" };
+    static const char *OS_KEYS[] = { "os", "os_version" };
+    static const char *LANG_KEYS[] = { "language" };
+    const fl_spoof_profile *prof = fl_spoof_profile_get((fl_os_kind)fl_config_os(c->cfg));
+    const char **keys = NULL;
+    size_t nk = 0;
+    int ts_too = 0;
+    switch (qs) {
+    case FL_Q_BASE:
+        if (prof->android_query) { keys = ANDROID_KEYS; nk = FL_ARRAY_LEN(ANDROID_KEYS); }
+        else { keys = DESKTOP_KEYS; nk = FL_ARRAY_LEN(DESKTOP_KEYS); }
+        ts_too = 1;
+        break;
+    case FL_Q_OS: keys = OS_KEYS; nk = FL_ARRAY_LEN(OS_KEYS); break;
+    case FL_Q_LANG: keys = LANG_KEYS; nk = FL_ARRAY_LEN(LANG_KEYS); break;
+    case FL_Q_NONE: break;
+    }
     qpair q[64];
     int n = 0;
     char ts[32];
-    if (base) {
-        for (size_t i = 0; i < FL_ARRAY_LEN(BASE_KEYS); i++) {
-            q[n].k = BASE_KEYS[i];
-            q[n].v = fl_strdup(fl_spoof_get(c->cfg, BASE_KEYS[i]));
-            n++;
-        }
+    for (size_t i = 0; i < nk; i++) {
+        q[n].k = keys[i];
+        q[n].v = fl_strdup(fl_spoof_get(c->cfg, keys[i]));
+        n++;
+    }
+    if (ts_too) {
         snprintf(ts, sizeof ts, "%lld", fl_client_now(c));
         q[n].k = "timestamp";
         q[n].v = fl_strdup(ts);
@@ -150,10 +176,11 @@ static char *build_query(const fl_client *c, int base, const fl_kv *extra, int e
         free(ev);
         free(q[i].v);
     }
+    if (!b.data) fl_buf_puts(&b, "");
     return fl_buf_steal(&b);
 }
 
-char *fl_client_base_query(const fl_client *c) { return build_query(c, 1, NULL, 0); }
+char *fl_client_base_query(const fl_client *c) { return build_query(c, FL_Q_BASE, NULL, 0); }
 
 /* ------------------------------------------------------------ signing rules */
 
@@ -227,6 +254,20 @@ static void parse_envelope(fl_resp *out, const fl_http_response *hr) {
     fl_set_str(&out->message, fl_json_str(root, "message") ? fl_json_str(root, "message") : "");
     if (fl_json_str(root, "action")) fl_set_str(&out->action, fl_json_str(root, "action"));
     out->data = cJSON_GetObjectItemCaseSensitive(root, "data");
+    /* Double envelope (user's reference client, seen on /api/v1/login): the
+     * outer `data` is a JSON *string* holding the real object, e.g.
+     * {"code":0,"data":"{\"next\":{\"action\":\"main\"}}"}. Parse it in place. */
+    if (cJSON_IsString(out->data) && out->data->valuestring) {
+        const char *t = out->data->valuestring;
+        while (*t == ' ' || *t == '\t' || *t == '\r' || *t == '\n') t++;
+        if (*t == '{' || *t == '[') {
+            cJSON *inner = cJSON_Parse(t);
+            if (inner) {
+                cJSON_ReplaceItemInObjectCaseSensitive(root, "data", inner);
+                out->data = inner;
+            }
+        }
+    }
 }
 
 static int tenant_ready(const fl_client *c) {
@@ -246,6 +287,11 @@ static void seed_device_cookies(fl_client *c, const char *host) {
 
 int fl_api_call(fl_client *c, const char *method, fl_host_kind kind, const char *path,
                 const fl_kv *extra, int extra_n, const cJSON *body, fl_resp *out) {
+    return fl_api_call_q(c, method, kind, path, FL_Q_BASE, extra, extra_n, body, out);
+}
+
+int fl_api_call_q(fl_client *c, const char *method, fl_host_kind kind, const char *path, fl_query_style qs,
+                  const fl_kv *extra, int extra_n, const cJSON *body, fl_resp *out) {
     memset(out, 0, sizeof *out);
     c->warn[0] = 0;
     if (!c->tr.perform) { resp_fail(out, FL_ERR_STATE, "no transport%s", NULL); return out->code; }
@@ -262,7 +308,7 @@ int fl_api_call(fl_client *c, const char *method, fl_host_kind kind, const char 
         fl_buf_append(&url, d, dl);
     }
     fl_buf_puts(&url, path);
-    char *query = build_query(c, 1, extra, extra_n);
+    char *query = build_query(c, qs, extra, extra_n);
     if (query && *query) fl_buf_printf(&url, "%s%s", strchr(url.data, '?') ? "&" : "?", query);
     free(query);
 
@@ -283,6 +329,8 @@ int fl_api_call(fl_client *c, const char *method, fl_host_kind kind, const char 
     }
     char *cookie = fl_jar_header(&c->cfg->jar, host, upath, thost, now);
     const char *csrf = fl_jar_get(&c->cfg->jar, host, "csrf-token");
+    const char *admin_csrf = fl_jar_get(&c->cfg->jar, host, "admin-csrf-token");
+    if (!admin_csrf && thost) admin_csrf = fl_jar_get(&c->cfg->jar, thost, "admin-csrf-token");
     const char *jwt = NULL;
     if (kind == FL_HOST_NODE) {
         /* SPEC_VPN §2.1: node requests carry jwt-token = value of cookie vpn-token */
@@ -315,13 +363,35 @@ int fl_api_call(fl_client *c, const char *method, fl_host_kind kind, const char 
         }
     }
 
-    fl_header hdrs[10];
+    /* Origin / Referer = tenant origin on tenant and node requests, and the
+     * admin-csrf-token echo: both from the user's reference client (the
+     * portal JS's getCsrfTokenHeaders; the node checks the CSRF pair). */
+    char *origin = NULL, *referer = NULL;
+    if ((kind == FL_HOST_TENANT || kind == FL_HOST_NODE) && tenant_ready(c)) {
+        const char *d = c->cfg->company.domain;
+        size_t dl = strlen(d);
+        while (dl && d[dl - 1] == '/') dl--;
+        fl_buf o = {0}, rf = {0};
+        fl_buf_append(&o, d, dl);
+        fl_buf_append(&rf, d, dl);
+        fl_buf_puts(&rf, "/");
+        origin = fl_buf_steal(&o);
+        referer = fl_buf_steal(&rf);
+    }
+
+    fl_header hdrs[14];
     int nh = 0;
     hdrs[nh++] = (fl_header){ "User-Agent", ua };
     hdrs[nh++] = (fl_header){ "Accept", "application/json" };
+    hdrs[nh++] = (fl_header){ "Accept-Language", "en-US" };
     if (body_txt) hdrs[nh++] = (fl_header){ "Content-Type", "application/json" };
     if (cookie && *cookie) hdrs[nh++] = (fl_header){ "Cookie", cookie };
     if (csrf && *csrf) hdrs[nh++] = (fl_header){ "csrf-token", csrf };
+    if (admin_csrf && *admin_csrf) hdrs[nh++] = (fl_header){ "admin-csrf-token", admin_csrf };
+    if (origin) {
+        hdrs[nh++] = (fl_header){ "Origin", origin };
+        hdrs[nh++] = (fl_header){ "Referer", referer };
+    }
     if (jwt && *jwt) hdrs[nh++] = (fl_header){ "jwt-token", jwt };
     if (sign) hdrs[nh++] = (fl_header){ "Sign", sign };
 
@@ -357,9 +427,22 @@ int fl_api_call(fl_client *c, const char *method, fl_host_kind kind, const char 
         req.timeout_ms = 15000;
     }
 
+    /* upstream proxy (chaining) */
+    fl_upstream up;
+    char proxy_url[300] = "", uperr[160] = "";
+    if (fl_upstream_parse(c->cfg->upstream_proxy, &up, uperr, sizeof uperr) == 0 && up.scheme != FL_UP_NONE) {
+        fl_upstream_curl_url(&up, proxy_url, sizeof proxy_url);
+        req.proxy = proxy_url;
+        req.proxy_user = up.user[0] ? up.user : NULL;
+        req.proxy_pass = up.user[0] ? up.pass : NULL;
+    }
+
     fl_http_response hr;
     memset(&hr, 0, sizeof hr);
-    if (c->tr.perform(c->tr.user, &req, &hr) != 0 || hr.status == 0) {
+    if (uperr[0]) {
+        out->http_status = 0;
+        resp_fail(out, FL_ERR_TRANSPORT, "%s", uperr);
+    } else if (c->tr.perform(c->tr.user, &req, &hr) != 0 || hr.status == 0) {
         out->http_status = 0;
         resp_fail(out, FL_ERR_TRANSPORT, "network error: %s", hr.error[0] ? hr.error : "unknown");
     } else {
@@ -369,6 +452,9 @@ int fl_api_call(fl_client *c, const char *method, fl_host_kind kind, const char 
     if (out->code == FL_CODE_SESSION_INVALID) c->cfg->logged_in = 0;
 
     fl_http_response_free(&hr);
+    fl_upstream_wipe(&up);
+    free(origin);
+    free(referer);
     free(pin);
     free(sign);
     free(ua);
@@ -412,8 +498,8 @@ static void company_from_json(fl_company *k, const cJSON *d) {
 static int match_one(fl_client *c, const char *url, const char *code, fl_resp *out) {
     cJSON *body = cJSON_CreateObject();
     cJSON_AddStringToObject(body, "code", code);
-    fl_kv q[] = { { "language", fl_spoof_get(c->cfg, "language") } };
-    fl_api_call(c, "POST", FL_HOST_ABSOLUTE, url, q, 1, body, out);
+    /* reference client: POST /api/match?language=en {code}, nothing else */
+    fl_api_call_q(c, "POST", FL_HOST_ABSOLUTE, url, FL_Q_LANG, NULL, 0, body, out);
     cJSON_Delete(body);
     return out->code;
 }
@@ -474,14 +560,20 @@ int fl_api_ping(fl_client *c, fl_resp *out) {
 
 /* ------------------------------------------------------------ login */
 
+/* 3.2.16 login calls carry no query parameters (reference client; F1 sent
+ * the daemon base set, see fl_query_style). */
 int fl_api_login_setting(fl_client *c, fl_resp *out) {
-    return fl_api_call(c, "GET", FL_HOST_TENANT, "/api/login/setting", NULL, 0, NULL, out);
+    return fl_api_call_q(c, "GET", FL_HOST_TENANT, "/api/login/setting", FL_Q_NONE, NULL, 0, NULL, out);
+}
+
+static int post_json_q(fl_client *c, const char *path, fl_query_style qs, cJSON *body, fl_resp *out) {
+    int rc = fl_api_call_q(c, "POST", FL_HOST_TENANT, path, qs, NULL, 0, body, out);
+    cJSON_Delete(body);
+    return rc;
 }
 
 static int post_json(fl_client *c, const char *path, cJSON *body, fl_resp *out) {
-    int rc = fl_api_call(c, "POST", FL_HOST_TENANT, path, NULL, 0, body, out);
-    cJSON_Delete(body);
-    return rc;
+    return post_json_q(c, path, FL_Q_NONE, body, out);
 }
 
 static cJSON *scene_body(void) {
@@ -518,7 +610,7 @@ int fl_api_login_password(fl_client *c, const char *account_type, const char *ac
         return out->code;
     }
     cJSON *b = scene_body();
-    cJSON_AddStringToObject(b, "account_type", account_type ? account_type : "userid");
+    cJSON_AddStringToObject(b, "account_type", (account_type && *account_type) ? account_type : "email");
     cJSON_AddStringToObject(b, "account", acc);
     cJSON_AddStringToObject(b, "password", enc);
     fl_secure_zero(enc, strlen(enc));
@@ -555,7 +647,7 @@ int fl_api_mfa_send(fl_client *c, const char *mfa_type, const char *account, fl_
     cJSON_AddStringToObject(b, "mfa_type", mfa_type);
     cJSON_AddStringToObject(b, "login_scene", FL_LOGIN_SCENE);
     cJSON_AddStringToObject(b, "account", account ? account : "");
-    return post_json(c, "/api/v1/login/mfa/send", b, out);
+    return post_json_q(c, "/api/v1/login/mfa/send", FL_Q_OS, b, out);
 }
 
 int fl_api_mfa_verify(fl_client *c, const char *mfa_type, const char *account, const char *code,
@@ -574,7 +666,28 @@ int fl_api_mfa_verify(fl_client *c, const char *mfa_type, const char *account, c
         cJSON_AddStringToObject(b, "code", cd ? cd : "");
         free(cd);
     }
-    return post_json(c, "/api/v1/login/mfa/verify", b, out);
+    return post_json_q(c, "/api/v1/login/mfa/verify", FL_Q_OS, b, out);
+}
+
+int fl_api_mfa_types(fl_client *c, fl_resp *out) {
+    return fl_api_call_q(c, "GET", FL_HOST_TENANT, "/api/mfa/type", FL_Q_OS, NULL, 0, NULL, out);
+}
+
+int fl_api_vpn_mfa_verify(fl_client *c, const char *code, const char *code_type, fl_resp *out) {
+    char *cd = trimmed(code);
+    cJSON *b = cJSON_CreateObject();
+    cJSON_AddStringToObject(b, "mfa_scene", "vpn");
+    cJSON_AddStringToObject(b, "code", cd ? cd : "");
+    cJSON_AddStringToObject(b, "code_type", (code_type && *code_type) ? code_type : "otp");
+    free(cd);
+    return post_json(c, "/api/mfa/code/verify", b, out);
+}
+
+int fl_api_vpn_mfa_send(fl_client *c, const char *code_type, fl_resp *out) {
+    cJSON *b = cJSON_CreateObject();
+    cJSON_AddStringToObject(b, "mfa_scene", "vpn");
+    cJSON_AddStringToObject(b, "code_type", code_type ? code_type : "");
+    return post_json(c, "/api/mfa/code/send", b, out);
 }
 
 int fl_api_login_select(fl_client *c, const char *select_uid, fl_resp *out) {

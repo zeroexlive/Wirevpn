@@ -103,7 +103,11 @@ int fl_login_apply_next(fl_login *l, const cJSON *next) {
     }
     l->mfa_sent = 0;
     if (!strcmp(action, "main")) {
-        goto_step(l, FL_STEP_CHOOSE);
+        /* F3: "main" = signed in, go to the main layout. This follows the
+         * user's reference client (github.com/zeroexlive/Vpn), verified on a
+         * live tenant. The F1 reading of the renderer bundle (SPEC_CLIENT_API
+         * §4) had treated it as "back to the method chooser". */
+        login_complete(l);
     } else if (!strcmp(action, "2FA")) {
         strv_from_json(cJSON_GetObjectItemCaseSensitive(next, "auth_list"), &l->mfa_types, &l->mfa_count);
         fl_set_str(&l->mfa_email, fl_json_str(next, "email"));
@@ -315,7 +319,7 @@ int fl_login_password(fl_login *l, fl_login_method m, const char *account_type, 
     const char *type = account_type;
     if (m == FL_METHOD_LDAP) type = "ldap";
     else if (m == FL_METHOD_RADIUS) type = "radius";
-    else if (!type || !*type) type = "userid";
+    else if (!type || !*type) type = "email";   /* primary path: e-mail + password */
     remember_account(l, type, account);
     fl_resp r;
     fl_api_login_password(l->c, type, account, password, &r);
@@ -323,7 +327,7 @@ int fl_login_password(fl_login *l, fl_login_method m, const char *account_type, 
 }
 
 int fl_login_totp(fl_login *l, const char *account_type, const char *account, const char *code) {
-    const char *type = (account_type && *account_type) ? account_type : "userid";
+    const char *type = (account_type && *account_type) ? account_type : "email";
     remember_account(l, type, account);
     fl_resp r;
     fl_api_login_verify(l->c, type, "otp", account, code, &r);

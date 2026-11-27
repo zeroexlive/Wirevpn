@@ -1,5 +1,6 @@
 /* fl_wg_transport.c - see fl_wg_transport.h */
 #include "fl_wg_transport.h"
+#include "fl_upstream.h"
 #include "fl_util.h"
 
 #include <errno.h>
@@ -59,6 +60,9 @@ typedef struct sock_tr {
     socklen_t addrlen;
     long long last_rx_ms;
     fl_wg_framer *framer;
+    fl_upstream *up;          /* TCP through an upstream proxy (owned copy), NULL = direct */
+    char host[256];
+    int port;
 } sock_tr;
 
 static long long mono_ms(void) {
@@ -102,6 +106,18 @@ static int write_all(sock_tr *s, const uint8_t *p, size_t n, int deadline_ms) {
 }
 
 static int tcp_dial(sock_tr *s) {
+    if (s->up) {
+        char e[160];
+        int pfd = fl_upstream_dial(s->up, s->host, s->port, 5000, e, sizeof e);
+        if (pfd < 0) { snprintf(s->base.last_error, sizeof s->base.last_error, "%s", e); return -1; }
+        set_nonblock(pfd);
+        int on = 1;
+        setsockopt(pfd, IPPROTO_TCP, TCP_NODELAY, &on, sizeof on);
+        s->fd = pfd;
+        s->last_rx_ms = mono_ms();
+        fl_wg_framer_reset(s->framer);
+        return 0;
+    }
     int fd = socket(s->addr.ss_family, SOCK_STREAM | SOCK_CLOEXEC, 0);
     if (fd < 0) { seterr(&s->base, "socket"); return -1; }
     set_nonblock(fd);
@@ -195,6 +211,7 @@ static int st_pollfd(fl_wg_transport *t) { return ((sock_tr *)t)->fd; }
 static void st_destroy(fl_wg_transport *t) {
     sock_tr *s = (sock_tr *)t;
     st_close_fd(s);
+    if (s->up) { fl_upstream_wipe(s->up); free(s->up); }
     free(s->framer);
     free(s);
 }
@@ -249,6 +266,19 @@ fl_wg_transport *fl_wg_tcp_open(const char *host, int port, char *err, size_t er
     sock_tr *s = st_new("tcp", 1);
     if (!s) return NULL;
     if (resolve(host, port, SOCK_STREAM, &s->addr, &s->addrlen, err, errcap)) { st_destroy(&s->base); return NULL; }
+    s->lazy = 1;
+    return &s->base;
+}
+
+fl_wg_transport *fl_wg_tcp_open_via(const char *host, int port, const fl_upstream *up, char *err, size_t errcap) {
+    if (!up || up->scheme == FL_UP_NONE) return fl_wg_tcp_open(host, port, err, errcap);
+    sock_tr *s = st_new("tcp+proxy", 1);
+    if (!s) return NULL;
+    s->up = malloc(sizeof *s->up);
+    if (!s->up) { st_destroy(&s->base); return NULL; }
+    *s->up = *up;
+    fl_strlcpy(s->host, host, sizeof s->host);
+    s->port = port;
     s->lazy = 1;
     return &s->base;
 }

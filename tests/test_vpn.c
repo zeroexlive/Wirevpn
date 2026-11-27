@@ -117,8 +117,9 @@ void suite_vpnapi(void) {
     CHECK(strstr(q->url, "app_version=3.2.16") != NULL);
     CHECK(strstr(q->url, "build_number=8362") != NULL);
     CHECK(strstr(q->url, "timestamp=1700000000") != NULL);
-    CHECK_STR(q->body, "{\"mode\":\"Split\",\"not_auto\":true,\"export_id\":0,"
-                       "\"public_key\":\"Q0xJRU5UUFVCS0VZQ0xJRU5UUFVCS0VZQ0xJRU5UUA==\",\"otp\":\"123456\"}");
+    /* body shape + key order of the Android 3.2.16 client (user's reference client) */
+    CHECK_STR(q->body, "{\"mode\":\"Split\",\"public_key\":\"Q0xJRU5UUFVCS0VZQ0xJRU5UUFVCS0VZQ0xJRU5UUA==\","
+                       "\"otp\":\"123456\",\"export_id\":0,\"sign_token\":\"\",\"not_auto\":true}");
     CHECK(strstr(q->body, "smac") == NULL);              /* never the real MAC */
     CHECK_STR(mock_header(q, "jwt-token"), "jwtABC");    /* = cookie vpn-token */
     CHECK_STR(mock_header(q, "csrf-token"), "tok123");
@@ -176,11 +177,12 @@ void suite_vpnapi(void) {
              "\"vpn_mtu\":1400,\"vpn_route_full\":\"0.0.0.0/1,128.0.0.0/1\"}}", spub_b64, spub_b64);
     mock_add(&m, "/vpn/conn", 200, body, NULL);
     fl_vpn_node n6 = make_node("fd00::1", 0);
-    fl_vpn_conn_req rq2 = { 1, 0, 3, "AAAA", "" };
+    fl_vpn_conn_req rq2 = { 1, 0, 3, "AAAA", "", "st-prev" };
     CHECK_INT(fl_api_vpn_conn(&c, &n6, &rq2, &pc, &r), FL_OK);
     fl_resp_free(&r);
     CHECK(!strncmp(m.reqs[0].url, "https://[fd00::1]:8443/vpn/conn?", 32));
-    CHECK_STR(m.reqs[0].body, "{\"mode\":\"Full\",\"not_auto\":false,\"export_id\":3,\"public_key\":\"AAAA\"}");
+    CHECK_STR(m.reqs[0].body, "{\"mode\":\"Full\",\"public_key\":\"AAAA\",\"export_id\":3,"
+                              "\"sign_token\":\"st-prev\",\"not_auto\":false}");
     CHECK_STR(pc.ip, "10.1.1.2");
     CHECK_INT(pc.prefix, 16);
     CHECK_INT(pc.has_psk, 1);

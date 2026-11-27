@@ -104,12 +104,14 @@ int fl_api_vpn_ping(fl_client *c, const fl_vpn_node *n, fl_resp *out) {
 
 int fl_api_vpn_conn(fl_client *c, const fl_vpn_node *n, const fl_vpn_conn_req *rq, fl_vpn_peer_cfg *cfg,
                     fl_resp *out) {
+    /* key order as the reference client sends it */
     cJSON *b = cJSON_CreateObject();
     cJSON_AddStringToObject(b, "mode", fl_vpn_mode_str(rq->full));
-    cJSON_AddBoolToObject(b, "not_auto", rq->not_auto ? 1 : 0);
-    cJSON_AddNumberToObject(b, "export_id", rq->export_id);
     cJSON_AddStringToObject(b, "public_key", rq->public_key ? rq->public_key : "");
     if (rq->otp && *rq->otp) cJSON_AddStringToObject(b, "otp", rq->otp);
+    cJSON_AddNumberToObject(b, "export_id", rq->export_id);
+    cJSON_AddStringToObject(b, "sign_token", rq->sign_token ? rq->sign_token : "");
+    cJSON_AddBoolToObject(b, "not_auto", rq->not_auto ? 1 : 0);
     char *url = fl_vpn_node_url(n, "/vpn/conn");
     int rc = fl_api_call(c, "POST", FL_HOST_NODE, url, NULL, 0, b, out);
     free(url);

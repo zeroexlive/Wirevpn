@@ -12,6 +12,7 @@ void mock_free(mock_http *m) {
     }
     for (int i = 0; i < m->nreqs; i++) {
         free(m->reqs[i].method); free(m->reqs[i].url); free(m->reqs[i].body);
+        free(m->reqs[i].proxy); free(m->reqs[i].proxy_user);
         for (int j = 0; j < m->reqs[i].nh; j++) { free(m->reqs[i].hname[j]); free(m->reqs[i].hval[j]); }
     }
     memset(m, 0, sizeof *m);
@@ -44,6 +45,8 @@ static int perform(void *user, const fl_http_request *req, fl_http_response *res
         q->method = fl_strdup(req->method);
         q->url = fl_strdup(req->url);
         q->body = req->body ? fl_strndup(req->body, req->body_len) : NULL;
+        q->proxy = req->proxy ? fl_strdup(req->proxy) : NULL;
+        q->proxy_user = req->proxy_user ? fl_strdup(req->proxy_user) : NULL;
         for (int i = 0; i < req->header_count && i < 16; i++) {
             q->hname[q->nh] = fl_strdup(req->headers[i].name);
             q->hval[q->nh] = fl_strdup(req->headers[i].value);

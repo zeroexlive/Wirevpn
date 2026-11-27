@@ -59,6 +59,13 @@ struct fl_wg_transport {
 fl_wg_transport *fl_wg_udp_open(const char *host, int port, char *err, size_t errcap);
 /* WireGuard-over-TCP to host:port, dialled lazily on first send. */
 fl_wg_transport *fl_wg_tcp_open(const char *host, int port, char *err, size_t errcap);
+/* WireGuard-over-TCP dialled THROUGH an upstream proxy (SOCKS5 CONNECT /
+ * HTTP CONNECT, fl_upstream.h). The host name is handed to the proxy as is
+ * (no local resolution). up == NULL or scheme NONE behaves like
+ * fl_wg_tcp_open. The proxy settings are copied. */
+struct fl_upstream;
+fl_wg_transport *fl_wg_tcp_open_via(const char *host, int port, const struct fl_upstream *up, char *err,
+                                    size_t errcap);
 /* Wrap an existing fd (ownership taken). framed=0: one message per read
  * (SOCK_DGRAM / SOCK_SEQPACKET); framed=1: LE32 framing over a stream. */
 fl_wg_transport *fl_wg_fd_transport(int fd, int framed);

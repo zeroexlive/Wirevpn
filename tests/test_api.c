@@ -77,9 +77,11 @@ void suite_api(void) {
     fl_resp_free(&r);
     const mock_req *q = mock_last(&m);
     CHECK_STR(q->method, "GET");
-    CHECK_STR(q->url, "https://vpn.acme.test/api/login/setting?app_version=3.2.16&brand=LENOVO&build_number=8362"
-                      "&client_source=FeiLian&language=en&model=ThinkPad+T14+Gen+2&os=Windows&os_release=Windows+10+Pro"
-                      "&os_version=10.0.19045&soc=x86_64&timestamp=1700000000");
+    /* F3: 3.2.16 login calls carry no query (user's reference client) */
+    CHECK_STR(q->url, "https://vpn.acme.test/api/login/setting");
+    CHECK_STR(mock_header(q, "Origin"), "https://vpn.acme.test");
+    CHECK_STR(mock_header(q, "Referer"), "https://vpn.acme.test/");
+    CHECK_STR(mock_header(q, "Accept-Language"), "en-US");
     CHECK_STR(mock_header(q, "User-Agent"), "CorpLink/3.2.16 (windows; Windows 10.0.19045; en)");
     CHECK_STR(mock_header(q, "Cookie"), "device_id=0123456789abcdef0123456789abcdef; device_name=DESKTOP-ABC1234");
     CHECK(mock_header(q, "csrf-token") == NULL);
@@ -93,6 +95,10 @@ void suite_api(void) {
     CHECK_STR(mock_header(q, "csrf-token"), "tok123");
     CHECK(strstr(mock_header(q, "Cookie"), "csrf-token=tok123") != NULL);
     CHECK(url_has(q, "timestamp=1700000010"));
+    /* the full desktop base set still decorates non-login tenant calls */
+    CHECK_STR(q->url, "https://vpn.acme.test/api/info/ping?app_version=3.2.16&brand=LENOVO&build_number=8362"
+                      "&client_source=FeiLian&language=en&model=ThinkPad+T14+Gen+2&os=Windows&os_release=Windows+10+Pro"
+                      "&os_version=10.0.19045&soc=x86_64&timestamp=1700000010");
 
     /* --- envelope handling */
     mock_add(&m, "/api/info/ping", 200, "[1,2]", NULL);                 /* no envelope -> data */

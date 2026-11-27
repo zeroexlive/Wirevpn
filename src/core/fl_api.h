@@ -5,7 +5,7 @@
  * daemon decorates it (SPEC_VPN §2.1):
  *   - the base query parameters (language, timestamp, os, model, brand,
  *     client_source, app_version, build_number, os_version, os_release, soc),
- *     all taken from the SPOOFED Windows identity (fl_spoof.h / config "spoof"),
+ *     all taken from the SPOOFED identity of the selected OS profile (fl_spoof.h, config "spoof"),
  *   - User-Agent "CorpLink/%s (%s; %s %s; %s)" from the same spoofed identity,
  *   - Cookie from our own jar, csrf-token echoed from its cookie,
  *   - a `Sign` header when the path matches a signing rule and a root
@@ -94,6 +94,20 @@ int  fl_sign_rule_lookup(const fl_config *cfg, const char *path, uint64_t *mask)
 
 typedef struct fl_kv { const char *k, *v; } fl_kv;
 
+/* Which query parameters decorate a request.
+ * F3: the login family follows the user's reference client
+ * (github.com/zeroexlive/Vpn, tested against a live tenant): 3.2.16's
+ * /api/login/setting and /api/v1/login take NO query parameters, the login
+ * MFA calls take only os/os_version, /api/match only language. F1 sent the
+ * full daemon set everywhere (SPEC_VPN §2.1); that is kept for the VPN list,
+ * node, logout and info endpoints. */
+typedef enum fl_query_style {
+    FL_Q_BASE = 0,   /* full base set of the selected OS profile + timestamp */
+    FL_Q_NONE,       /* no base parameters (only `extra`) */
+    FL_Q_OS,         /* os + os_version */
+    FL_Q_LANG        /* language */
+} fl_query_style;
+
 typedef enum fl_host_kind {
     FL_HOST_TENANT = 0,   /* path relative to cfg->company.domain */
     FL_HOST_ABSOLUTE,     /* path is a full URL (discovery) */
@@ -106,6 +120,9 @@ typedef enum fl_host_kind {
  * Always fills `out` (out->code tells the outcome). Returns out->code. */
 int fl_api_call(fl_client *c, const char *method, fl_host_kind kind, const char *path,
                 const fl_kv *extra, int extra_n, const cJSON *body, fl_resp *out);
+/* same with an explicit query style */
+int fl_api_call_q(fl_client *c, const char *method, fl_host_kind kind, const char *path, fl_query_style qs,
+                  const fl_kv *extra, int extra_n, const cJSON *body, fl_resp *out);
 
 /* ------------------------------------------------------------ discovery */
 
@@ -120,8 +137,9 @@ int fl_api_ping(fl_client *c, fl_resp *out);
 /* ------------------------------------------------------------ login */
 
 int fl_api_login_setting(fl_client *c, fl_resp *out);
-/* POST /api/v1/login {login_scene, account_type, account, password:aes}.
- * account_type: userid|email|mobile for FeiLian, "ldap" or "radius". */
+/* POST /api/v1/login {login_scene, account_type, account, password:aes}, no query.
+ * account_type: email (default, the primary path)|userid|mobile for FeiLian,
+ * "ldap" or "radius". NULL -> "email". */
 int fl_api_login_password(fl_client *c, const char *account_type, const char *account,
                           const char *password, fl_resp *out);
 /* POST /api/v1/login/send {account, login_scene, account_type, login_type} */
@@ -135,6 +153,13 @@ int fl_api_mfa_send(fl_client *c, const char *mfa_type, const char *account, fl_
  * (mfa_type "password": password=aes(code), code="") */
 int fl_api_mfa_verify(fl_client *c, const char *mfa_type, const char *account, const char *code,
                       fl_resp *out);
+/* GET /api/mfa/type?os=&os_version= : MFA types the tenant offers */
+int fl_api_mfa_types(fl_client *c, fl_resp *out);
+/* VPN-connect MFA (reference client, 3.2.16 desktop store): verify the code
+ * FIRST, then connect. POST /api/mfa/code/verify {mfa_scene:"vpn", code, code_type} */
+int fl_api_vpn_mfa_verify(fl_client *c, const char *code, const char *code_type, fl_resp *out);
+/* POST /api/mfa/code/send {mfa_scene:"vpn", code_type} (email / mobile) */
+int fl_api_vpn_mfa_send(fl_client *c, const char *code_type, fl_resp *out);
 /* POST /api/v1/login/select {select_uid, login_scene} */
 int fl_api_login_select(fl_client *c, const char *select_uid, fl_resp *out);
 /* POST /api/v1/login/skip {action:"ChangeInitPassword"} */

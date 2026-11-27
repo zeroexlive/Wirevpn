@@ -3,6 +3,7 @@
 #include "mock_http.h"
 #include "fl_login.h"
 #include "fl_crypto.h"
+#include "fl_spoof.h"
 #include "fl_util.h"
 
 #include <stdlib.h>
@@ -227,11 +228,13 @@ void suite_login(void) {
     e.cfg.logged_in = 0;
     fl_login_back(&e.l);
     mock_add(&e.m, "/api/v1/login/verify", 200, NEXT("{\"action\":\"main\"}"), NULL);
+    mock_add(&e.m, "/api/v1/config/client", 200, CFG_CLIENT, NULL);
     CHECK_INT(fl_login_totp(&e.l, "userid", "dave", "123456"), FL_OK);
-    b = last_body(&e);
+    b = cJSON_Parse(e.m.reqs[e.m.nreqs - 2].body);
     CHECK_STR(fl_json_str(b, "login_type"), "otp");
     cJSON_Delete(b);
-    CHECK_INT(e.l.step, FL_STEP_CHOOSE);
+    /* F3: next.action "main" = signed in (user's reference client) */
+    CHECK_INT(e.l.step, FL_STEP_DONE);
     teardown(&e);
 
     /* --- errors and hooks */
@@ -290,20 +293,38 @@ static int req_leaks(const mock_req *q, const char *needle) {
     return 0;
 }
 
-void suite_spoof(void) {
+/* F3: the reported OS is selectable. For EVERY profile: the whole login +
+ * VPN list + logout sequence carries that profile's coherent identity and
+ * nothing from the real machine. */
+static void spoof_one(fl_os_kind os) {
+    static const struct {
+        const char *ua, *os_q, *osv_q, *name_prefix;
+        size_t name_len;
+        int android_q;
+    } X[FL_OS_COUNT] = {
+        [FL_OS_WINDOWS] = { "CorpLink/3.2.16 (windows; Windows 10.0.19045; en)", "os=Windows", "os_version=10.0.19045",
+                            "DESKTOP-", 15, 0 },
+        [FL_OS_MACOS] = { "CorpLink/3.2.16 (macos; macOS 14.6.1; en)", "os=Mac", "os_version=14.6.1",
+                          "MacBook-Pro-", 16, 0 },
+        [FL_OS_ANDROID] = { "CorpLink/201000 (GooglePixel; Android 10; en)", "os=Android", "os_version=10",
+                            "Pixel 4", 7, 1 },
+    };
     env e;
     setup(&e);
-    fl_config_ensure_device(&e.cfg);   /* random identity, as on first run */
+    CHECK_INT(fl_config_set_os(&e.cfg, (int)os), 1);
+    CHECK_INT(fl_config_os(&e.cfg), (int)os);
     fl_set_str(&e.cfg.device_id, NULL);
-    fl_set_str(&e.cfg.device_name, NULL);
-    CHECK_INT(fl_config_ensure_device(&e.cfg), 1);
+    CHECK_INT(fl_config_ensure_device(&e.cfg), os == FL_OS_WINDOWS ? 1 : 1);
     CHECK_INT(strlen(e.cfg.device_id), 32);
-    CHECK(!strncmp(e.cfg.device_name, "DESKTOP-", 8) && strlen(e.cfg.device_name) == 15);
+    CHECK(!strncmp(e.cfg.device_name, X[os].name_prefix, strlen(X[os].name_prefix)));
+    CHECK_INT(strlen(e.cfg.device_name), X[os].name_len);
 
     company(&e);
     mock_add(&e.m, "/api/v1/login", 200, DONE, NULL);
     mock_add(&e.m, "/api/v1/config/client", 200, CFG_CLIENT, NULL);
-    fl_login_password(&e.l, FL_METHOD_PASSWORD, "userid", "alice", "pw");
+    fl_login_password(&e.l, FL_METHOD_PASSWORD, "email", "alice@acme.test", "pw");
+    mock_add(&e.m, "/api/v1/login/mfa/send", 200, "{\"code\":0}", NULL);
+    fl_login_mfa_send(&e.l, "email");
     mock_add(&e.m, "/api/vpn/list", 200, "{\"code\":0,\"data\":[]}", NULL);
     fl_vpn_list vl;
     fl_resp r;
@@ -312,38 +333,85 @@ void suite_spoof(void) {
     fl_vpn_list_free(&vl);
     mock_add(&e.m, "/api/logout", 200, "{\"code\":0}", NULL);
     fl_login_logout(&e.l);
-    CHECK(e.m.nreqs >= 6);
+    CHECK(e.m.nreqs >= 7);
 
     struct utsname u;
     char host[256] = "";
-    int have_uts = uname(&u) == 0;
+    int have_uts = uname(&u) == 0;   /* NO-SYSINFO-OK: test reads it only to prove it never leaks */
     gethostname(host, sizeof host - 1);
+    int with_query = 0;
     for (int i = 0; i < e.m.nreqs; i++) {
         const mock_req *q = &e.m.reqs[i];
         const char *ua = mock_header(q, "User-Agent");
-        CHECK(ua && strstr(ua, "(windows; Windows 10.0.19045;") != NULL);
-        CHECK(strstr(q->url, "os=Windows") != NULL);
-        CHECK(strstr(q->url, "os_version=10.0.19045") != NULL);
+        CHECK_STR(ua, X[os].ua);
+        if (strstr(q->url, "os=")) {
+            with_query++;
+            CHECK(strstr(q->url, X[os].os_q) != NULL);
+            CHECK(strstr(q->url, X[os].osv_q) != NULL);
+        }
+        if (strstr(q->url, "/api/vpn/list")) {
+            /* the Android client's query set vs the desktop daemon's */
+            CHECK_INT(strstr(q->url, "os_version_patch=") != NULL, X[os].android_q);
+            CHECK_INT(strstr(q->url, "soc=") != NULL, !X[os].android_q);
+            CHECK(strstr(q->url, X[os].android_q ? "build_number=2008" : "build_number=8362") != NULL);
+        }
         CHECK(!req_leaks(q, "linux"));
         CHECK(!req_leaks(q, "aarch64"));
         CHECK(!req_leaks(q, "ubuntu"));
         CHECK(!req_leaks(q, "debian"));
+        if (os != FL_OS_WINDOWS) CHECK(!req_leaks(q, "Windows"));
+        if (os != FL_OS_MACOS) CHECK(!req_leaks(q, "macOS"));
+        if (os != FL_OS_ANDROID) CHECK(!req_leaks(q, "Android"));
         if (have_uts) {
             CHECK(!req_leaks(q, u.release));
             if (strlen(u.nodename) >= 4) CHECK(!req_leaks(q, u.nodename));
         }
         if (strlen(host) >= 4) CHECK(!req_leaks(q, host));
     }
+    CHECK(with_query >= 3);   /* mfa/send, vpn/list, logout */
+    teardown(&e);
+}
 
-    /* config `spoof` overrides reach the wire */
+void suite_spoof(void) {
+    for (int k = 0; k < FL_OS_COUNT; k++) spoof_one((fl_os_kind)k);
+
+    /* parsing of the selector */
+    int known;
+    CHECK_INT(fl_spoof_os_parse("MacOS", &known), FL_OS_MACOS);
+    CHECK_INT(known, 1);
+    CHECK_INT(fl_spoof_os_parse("darwin", NULL), FL_OS_MACOS);
+    CHECK_INT(fl_spoof_os_parse("Android", NULL), FL_OS_ANDROID);
+    CHECK_INT(fl_spoof_os_parse("Windows", NULL), FL_OS_WINDOWS);   /* F1/F2 configs stored "Windows" */
+    CHECK_INT(fl_spoof_os_parse("linux", &known), FL_OS_WINDOWS);
+    CHECK_INT(known, 0);
+    CHECK_INT(fl_spoof_os_parse(NULL, NULL), FL_OS_WINDOWS);         /* default */
+
+    /* switching the profile regenerates the device name, keeps the id */
+    env e;
+    setup(&e);
+    char id[40];
+    fl_strlcpy(id, e.cfg.device_id, sizeof id);
+    fl_config_ensure_device(&e.cfg);
+    CHECK(!strncmp(e.cfg.device_name, "DESKTOP-", 8));
+    fl_config_set_os(&e.cfg, FL_OS_ANDROID);
+    CHECK_STR(e.cfg.device_name, "Pixel 4");
+    CHECK_STR(e.cfg.device_id, id);
+    fl_config_set_os(&e.cfg, FL_OS_WINDOWS);
+    CHECK(!strncmp(e.cfg.device_name, "DESKTOP-", 8));
+    CHECK_STR(e.cfg.device_id, id);
+
+    /* config `spoof` overrides reach the wire, `os` stays a selector */
+    company(&e);
     fl_set_str(&e.cfg.spoof.os_version, "10.0.22631");
     fl_set_str(&e.cfg.spoof.model, "Surface Laptop 5");
     mock_add(&e.m, "/api/info/ping", 200, "{\"code\":0}", NULL);
+    fl_resp r;
     fl_api_ping(&e.c, &r);
     fl_resp_free(&r);
     const mock_req *q = mock_last(&e.m);
     CHECK(strstr(q->url, "os_version=10.0.22631") != NULL);
     CHECK(strstr(q->url, "model=Surface+Laptop+5") != NULL);
+    CHECK(strstr(q->url, "os=Windows&") != NULL);
     CHECK_STR(mock_header(q, "User-Agent"), "CorpLink/3.2.16 (windows; Windows 10.0.22631; en)");
     teardown(&e);
 }

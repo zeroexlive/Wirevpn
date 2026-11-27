@@ -32,6 +32,10 @@ typedef struct fl_http_request {
     const char *pinned_key; /* curl CURLOPT_PINNEDPUBLICKEY syntax ("sha256//..."), NULL = no pin */
     int insecure;           /* disable peer verification (explicit opt-in only) */
     long timeout_ms;
+    /* upstream proxy (chaining, F3): curl proxy URL ("socks5h://h:p" /
+     * "http://h:p"), NULL = direct. Credentials separately. */
+    const char *proxy;
+    const char *proxy_user, *proxy_pass;
 } fl_http_request;
 
 typedef struct fl_http_response {

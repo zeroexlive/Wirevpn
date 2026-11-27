@@ -26,12 +26,23 @@ typedef struct fl_company {
     int enable_spa;
 } fl_company;
 
-/* Spoofed identity; NULL fields fall back to fl_spoof.h defaults. */
+/* Spoofed identity. `os` SELECTS the profile ("windows" default, "macos",
+ * "android"; fl_spoof.h); every other non-NULL field overrides that
+ * profile's value. NULL fields fall back to the profile. */
 typedef struct fl_spoof_cfg {
+    char *os;
     char *app_version, *build_number, *client_source;
-    char *os, *os_version, *os_release, *brand, *model, *soc, *language;
-    char *ua_platform, *ua_os_name;
+    char *os_version, *os_release, *os_version_patch, *brand, *model, *soc, *language;
+    char *ua_platform, *ua_os_name, *ua_app_version;
 } fl_spoof_cfg;
+
+/* how the tunnel is exposed (config "vpn_mode") */
+typedef enum fl_vpn_mode {
+    FL_MODE_TUN = 0,     /* "tun": kernel TUN + routes + DNS (needs root) */
+    FL_MODE_PROXY        /* "proxy": local SOCKS5/HTTP proxy, userspace TCP/IP, no root */
+} fl_vpn_mode;
+
+#define FL_PROXY_DEFAULT_PORT 1080
 
 typedef struct fl_sign_rule {
     char *url;                /* path, or prefix ending in '*' */
@@ -51,6 +62,13 @@ typedef struct fl_config {
     int insecure_nodes;       /* opt-in: skip TLS peer verification for VPN nodes */
     int logged_in;
     fl_spoof_cfg spoof;
+    char *device_name_os;     /* profile id device_name was generated for */
+    /* phase F3 */
+    char *upstream_proxy;     /* "socks5://[user:pass@]host:port" or "http://..." (chaining), NULL = direct */
+    int vpn_mode;             /* fl_vpn_mode */
+    char *proxy_listen;       /* proxy mode listen address, default 127.0.0.1 */
+    int proxy_port;           /* proxy mode port, default 1080 */
+    int proxy_direct;         /* proxy mode, Split: non-VPN destinations go direct (default 1) */
     fl_sign_rule *rules;      /* server rules from signing_config (empty -> local defaults) */
     int rule_count;
     int server_signing_enabled; /* -1 unknown, 0 off, 1 on */
@@ -58,8 +76,17 @@ typedef struct fl_config {
     fl_cookie_jar jar;
 } fl_config;
 
-/* resolved spoof values (config override or compile-time default) */
+/* resolved spoof values (config override or the selected profile's value).
+ * Keys: os, os_version, os_release, os_version_patch, brand, model, soc,
+ * language, build_number, app_version, client_source, ua_platform,
+ * ua_os_name, ua_app_version. */
 const char *fl_spoof_get(const fl_config *c, const char *key);
+/* the selected profile (spoof.os) */
+int fl_config_os(const fl_config *c);   /* fl_os_kind */
+/* select a profile: stores spoof.os and regenerates a device_name that was
+ * generated for another profile (device_id is kept). Returns 1 if changed. */
+int fl_config_set_os(fl_config *c, int kind);
+const char *fl_vpn_mode_name(int mode);   /* "tun" / "proxy" */
 
 /* $XDG_CONFIG_HOME/corplink-c/config.json, or ~/.config/... ; malloc'd */
 char *fl_config_default_path(void);

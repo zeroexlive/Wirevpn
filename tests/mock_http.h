@@ -19,6 +19,7 @@ typedef struct mock_req {
     char *method, *url, *body;
     char *hname[16], *hval[16];
     int nh;
+    char *proxy, *proxy_user;   /* upstream proxy the request was told to use */
 } mock_req;
 
 typedef struct mock_http {

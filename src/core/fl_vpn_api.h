@@ -29,6 +29,7 @@ typedef struct fl_vpn_conn_req {
     int export_id;            /* 0 = default egress */
     const char *public_key;   /* base64 of the client X25519 public key */
     const char *otp;          /* only sent when non-empty */
+    const char *sign_token;   /* previous /vpn/conn data.sign_token, "" on a first connect */
 } fl_vpn_conn_req;
 
 /* parsed /vpn/conn data (VPNNodeConfig + VPNSetting) */
@@ -55,7 +56,8 @@ int  fl_vpn_peer_cfg_parse(const cJSON *data, fl_vpn_peer_cfg *out, char *err, s
 
 /* GET <node>/vpn/ping (keeps node cookies) */
 int fl_api_vpn_ping(fl_client *c, const fl_vpn_node *n, fl_resp *out);
-/* POST <node>/vpn/conn?<base> {mode, not_auto, export_id, public_key, otp?}.
+/* POST <node>/vpn/conn?<base> {mode, public_key, otp?, export_id, sign_token, not_auto}
+ * (body shape of the Android 3.2.16 client per the user's reference client).
  * On FL_OK and parsable data fills *cfg (may be NULL). */
 int fl_api_vpn_conn(fl_client *c, const fl_vpn_node *n, const fl_vpn_conn_req *rq, fl_vpn_peer_cfg *cfg,
                     fl_resp *out);
