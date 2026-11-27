@@ -216,11 +216,36 @@ Requirements: CMake ≥ 3.16, Ninja, a C11 compiler, libcurl, OpenSSL 3, and
 for the window: Xlib headers + libX11. CUI v1.4.0 is fetched with
 FetchContent.
 
-In this workspace (zig cc, no dev symlinks, so the libraries are linked by
-full path). The Xlib headers come from the Debian trixie packages
-`libx11-dev 2:1.8.12-1` and `x11proto-dev 2024.1-1`, unpacked with `dpkg -x`
-into `/workspace/tools/x11` (CMake looks there by default). The library
-itself is the system `libX11.so.6`.
+### On a normal machine
+
+Install the dev packages, then configure **without** any toolchain file;
+`find_library` / `find_path` locate the system libraries and headers.
+
+On Debian/Ubuntu:
+
+```sh
+sudo apt update
+sudo apt install -y cmake ninja-build build-essential pkg-config \
+    libcurl4-openssl-dev libssl-dev libx11-dev
+
+cmake -S . -B build -G Ninja -DFL_BUILD_TUI=ON
+ninja -C build
+ctest --test-dir build --output-on-failure
+```
+
+On a headless box with no X11, skip the window front-end:
+
+```sh
+cmake -S . -B build -G Ninja -DFL_BUILD_GUI=OFF -DFL_BUILD_TUI=ON
+```
+
+### In the Hark workspace (zig cc)
+
+This sandbox has no dev symlinks, so libraries are linked by full path, and
+the cross toolchain file targets `aarch64-linux-gnu.2.28`. The Xlib headers
+come from the Debian trixie packages `libx11-dev 2:1.8.12-1` and
+`x11proto-dev 2024.1-1`, unpacked with `dpkg -x` into `/workspace/tools/x11`
+(CMake looks there by default); the library is the system `libX11.so.6`.
 
 ```sh
 export PATH=/workspace/tools/cmake-venv/bin:$PATH
@@ -230,9 +255,6 @@ cmake -S . -B build -G Ninja \
 ninja -C build
 ctest --test-dir build --output-on-failure
 ```
-
-On a normal distribution, drop the toolchain file. `find_library` /
-`find_path` locate the system libraries and headers.
 
 | Option | Default | |
 |---|---|---|
