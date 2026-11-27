@@ -96,7 +96,9 @@ typedef struct fl_kv { const char *k, *v; } fl_kv;
 
 typedef enum fl_host_kind {
     FL_HOST_TENANT = 0,   /* path relative to cfg->company.domain */
-    FL_HOST_ABSOLUTE      /* path is a full URL (discovery, VPN node) */
+    FL_HOST_ABSOLUTE,     /* path is a full URL (discovery) */
+    FL_HOST_NODE          /* path is a full VPN node URL https://ip:api_port/...: shares the tenant
+                             cookie jar, sends jwt-token = cookie vpn-token, node TLS mode */
 } fl_host_kind;
 
 /* Send one API request. `extra` query pairs are merged with the base params.

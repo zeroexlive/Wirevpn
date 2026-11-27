@@ -274,8 +274,22 @@ int fl_api_call(fl_client *c, const char *method, fl_host_kind kind, const char 
     if (!method) method = body ? "POST" : "GET";
 
     time_t now = (time_t)(c->clock ? c->clock(c->clock_user) : (long long)time(NULL));
-    char *cookie = fl_jar_header(&c->cfg->jar, host, upath, NULL, now);
+    char *thost = NULL;
+    if (kind == FL_HOST_NODE && tenant_ready(c)) {
+        char *tp = NULL, *tq = NULL;
+        fl_url_split(c->cfg->company.domain, &thost, &tp, &tq);
+        free(tp);
+        free(tq);
+    }
+    char *cookie = fl_jar_header(&c->cfg->jar, host, upath, thost, now);
     const char *csrf = fl_jar_get(&c->cfg->jar, host, "csrf-token");
+    const char *jwt = NULL;
+    if (kind == FL_HOST_NODE) {
+        /* SPEC_VPN §2.1: node requests carry jwt-token = value of cookie vpn-token */
+        if (!csrf && thost) csrf = fl_jar_get(&c->cfg->jar, thost, "csrf-token");
+        jwt = fl_jar_get(&c->cfg->jar, host, "vpn-token");
+        if (!jwt && thost) jwt = fl_jar_get(&c->cfg->jar, thost, "vpn-token");
+    }
     char *ua = fl_client_user_agent(c->cfg);
 
     /* signing */
@@ -291,6 +305,7 @@ int fl_api_call(fl_client *c, const char *method, fl_host_kind kind, const char 
             si.body_len = body_txt ? strlen(body_txt) : 0;
             si.cookie = cookie;
             si.csrf_token = csrf;
+            si.jwt_token = jwt;
             sign = fl_sign_request(c->sign_secret, c->sign_secret_len, c->cfg->company.code,
                                    c->cfg->device_id, mask, &si);
         } else {
@@ -300,13 +315,14 @@ int fl_api_call(fl_client *c, const char *method, fl_host_kind kind, const char 
         }
     }
 
-    fl_header hdrs[8];
+    fl_header hdrs[10];
     int nh = 0;
     hdrs[nh++] = (fl_header){ "User-Agent", ua };
     hdrs[nh++] = (fl_header){ "Accept", "application/json" };
     if (body_txt) hdrs[nh++] = (fl_header){ "Content-Type", "application/json" };
     if (cookie && *cookie) hdrs[nh++] = (fl_header){ "Cookie", cookie };
     if (csrf && *csrf) hdrs[nh++] = (fl_header){ "csrf-token", csrf };
+    if (jwt && *jwt) hdrs[nh++] = (fl_header){ "jwt-token", jwt };
     if (sign) hdrs[nh++] = (fl_header){ "Sign", sign };
 
     fl_http_request req = {0};
@@ -332,6 +348,15 @@ int fl_api_call(fl_client *c, const char *method, fl_host_kind kind, const char 
         }
     }
 
+    if (kind == FL_HOST_NODE) {
+        /* nodes are addressed by IP: peer verified (tenant CA when self-signed), host name not */
+        const fl_company *co = &c->cfg->company;
+        req.tls = FL_TLS_NODE;
+        if (co->enable_self_signed && co->self_signed_cert && *co->self_signed_cert) req.ca_pem = co->self_signed_cert;
+        req.insecure = c->cfg->insecure_nodes;
+        req.timeout_ms = 15000;
+    }
+
     fl_http_response hr;
     memset(&hr, 0, sizeof hr);
     if (c->tr.perform(c->tr.user, &req, &hr) != 0 || hr.status == 0) {
@@ -350,6 +375,7 @@ int fl_api_call(fl_client *c, const char *method, fl_host_kind kind, const char 
     free(cookie);
     if (body_txt) { fl_secure_zero(body_txt, strlen(body_txt)); free(body_txt); }
     free(host);
+    free(thost);
     free(upath);
     free(uquery);
     fl_buf_free(&url);

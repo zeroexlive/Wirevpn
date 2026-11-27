@@ -59,7 +59,15 @@ add_library(fl_core STATIC
     src/core/fl_http_curl.c
     src/core/fl_config.c
     src/core/fl_api.c
-    src/core/fl_login.c)
+    src/core/fl_login.c
+    src/core/fl_wg_crypto.c
+    src/core/fl_wg_noise.c
+    src/core/fl_wg_transport.c
+    src/core/fl_wg_dev.c
+    src/core/fl_netcfg.c
+    src/core/fl_dns.c
+    src/core/fl_vpn_api.c
+    src/core/fl_vpn.c)
 target_include_directories(fl_core PUBLIC src/core)
 target_include_directories(fl_core SYSTEM PUBLIC ${FL_OPENSSL_INCLUDE_DIR} ${FL_OPENSSL_COMMON_INCLUDE_DIR}
                                                  ${FL_CURL_INCLUDE_DIR})
@@ -143,14 +151,15 @@ endif()
 if(FL_BUILD_TESTS)
     enable_testing()
     add_executable(fl_tests tests/test_main.c tests/test_crypto.c tests/test_api.c tests/test_login.c
-                            tests/mock_http.c)
+                            tests/test_wg.c tests/test_vpn.c tests/test_vpn2.c tests/mock_http.c)
     target_include_directories(fl_tests PRIVATE tests)
-    target_compile_definitions(fl_tests PRIVATE _POSIX_C_SOURCE=200809L)
+    target_compile_definitions(fl_tests PRIVATE _POSIX_C_SOURCE=200809L _DEFAULT_SOURCE)
     target_link_libraries(fl_tests PRIVATE fl_core)
     fl_warnings(fl_tests)
-    foreach(suite crypto sign util cookies api login spoof)
+    foreach(suite crypto sign util cookies api login spoof wg framing wgdev vpnapi net dns vpn)
         add_test(NAME ${suite} COMMAND fl_tests ${suite})
     endforeach()
+    set_tests_properties(wgdev PROPERTIES TIMEOUT 60)
 
     # Real-secret KAT: only when CORPLINK_SIGN_SECRET is set. Compares the C
     # signer with an independent Python implementation; exits 77 (skipped) otherwise.
@@ -161,6 +170,10 @@ if(FL_BUILD_TESTS)
         set_tests_properties(sign_real_secret PROPERTIES SKIP_RETURN_CODE 77)
         add_test(NAME vectors_ref
                  COMMAND ${FL_PYTHON} ${CMAKE_CURRENT_SOURCE_DIR}/tests/ref/kat_ref.py --check-c $<TARGET_FILE:fl_tests>)
+        # Noise IKpsk2 (CorpLink identifier + stock/PSK) known-answer vectors from an
+        # independent pure-Python implementation (primitives cross-checked vs openssl CLI)
+        add_test(NAME wg_vectors_ref
+                 COMMAND ${FL_PYTHON} ${CMAKE_CURRENT_SOURCE_DIR}/tests/ref/wg_ref.py --check-c $<TARGET_FILE:fl_tests>)
     endif()
 
     if(TARGET fl_ui_headless)

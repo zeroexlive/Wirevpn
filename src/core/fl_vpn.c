@@ -1,0 +1,416 @@
+/* fl_vpn.c - see fl_vpn.h */
+#include "fl_vpn.h"
+#include "fl_util.h"
+#include "fl_wg_crypto.h"
+
+#include <errno.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+
+#define FL_VPN_DEFAULT_MTU 1400   /* [U] vendor default when vpn_mtu is absent */
+
+const char *fl_vpn_state_str(fl_vpn_state s) {
+    switch (s) {
+    case FL_VPN_DISCONNECTED: return "disconnected";
+    case FL_VPN_CONNECTING: return "connecting";
+    case FL_VPN_CONNECTED: return "connected";
+    case FL_VPN_DISCONNECTING: return "disconnecting";
+    case FL_VPN_ERROR: return "error";
+    }
+    return "?";
+}
+
+void fl_fmt_bytes(unsigned long long n, char *out, size_t cap) {
+    if (n < 1024) snprintf(out, cap, "%llu B", n);
+    else if (n < 1024ULL * 1024) snprintf(out, cap, "%.1f KiB", (double)n / 1024.0);
+    else if (n < 1024ULL * 1024 * 1024) snprintf(out, cap, "%.1f MiB", (double)n / (1024.0 * 1024.0));
+    else snprintf(out, cap, "%.2f GiB", (double)n / (1024.0 * 1024.0 * 1024.0));
+}
+
+void fl_vpn_opts_init(fl_vpn_opts *o) {
+    memset(o, 0, sizeof *o);
+    o->protocol = -1;
+    o->tun_fd = -1;
+    o->not_auto = 1;
+}
+
+void fl_vpn_init(fl_vpn *v, fl_client *c) {
+    memset(v, 0, sizeof *v);
+    v->client = c;
+    v->net.tun_fd = -1;
+    pthread_mutex_init(&v->mu, NULL);
+    pthread_mutex_init(&v->client_mu, NULL);
+    pthread_mutex_init(&v->rep_mu, NULL);
+    pthread_cond_init(&v->rep_cv, NULL);
+}
+
+static void node_free(fl_vpn_node *n) {
+    free(n->name); free(n->display_name); free(n->icon); free(n->ip); free(n->tag_name);
+    memset(n, 0, sizeof *n);
+}
+
+static void node_copy(fl_vpn_node *d, const fl_vpn_node *s) {
+    *d = *s;
+    d->name = fl_strdup(s->name);
+    d->display_name = fl_strdup(s->display_name);
+    d->icon = fl_strdup(s->icon);
+    d->ip = fl_strdup(s->ip);
+    d->tag_name = fl_strdup(s->tag_name);
+}
+
+void fl_vpn_free(fl_vpn *v) {
+    fl_vpn_disconnect(v);
+    node_free(&v->node);
+    pthread_cond_destroy(&v->rep_cv);
+    pthread_mutex_destroy(&v->rep_mu);
+    pthread_mutex_destroy(&v->client_mu);
+    pthread_mutex_destroy(&v->mu);
+}
+
+void fl_vpn_lock_client(fl_vpn *v) { pthread_mutex_lock(&v->client_mu); }
+void fl_vpn_unlock_client(fl_vpn *v) { pthread_mutex_unlock(&v->client_mu); }
+
+static void set_state(fl_vpn *v, fl_vpn_state s, const char *err) {
+    pthread_mutex_lock(&v->mu);
+    v->st.state = s;
+    if (err) fl_strlcpy(v->st.error, err, sizeof v->st.error);
+    else if (s != FL_VPN_ERROR) v->st.error[0] = 0;
+    pthread_mutex_unlock(&v->mu);
+}
+
+void fl_vpn_status_get(fl_vpn *v, fl_vpn_status *out) {
+    pthread_mutex_lock(&v->mu);
+    *out = v->st;
+    int up = v->dev_up;
+    pthread_mutex_unlock(&v->mu);
+    if (up) {
+        fl_wg_dev_stats(&v->dev, &out->wg);
+        fl_strlcpy(out->proto, out->wg.using_tcp ? "TCP" : "UDP", sizeof out->proto);
+    }
+}
+
+/* ------------------------------------------------------------ plan */
+
+static void add_norm(fl_strlist *l4, fl_strlist *l6, const char *s) {
+    char n[96];
+    int k = fl_route_normalise(s, n, sizeof n);
+    if (k == 4 && l4 && !fl_strlist_has(l4, n)) fl_strlist_add(l4, n);
+    if (k == 6 && l6 && !fl_strlist_has(l6, n)) fl_strlist_add(l6, n);
+}
+
+void fl_vpn_build_plan(const fl_vpn_node *node, const fl_vpn_peer_cfg *pc, int full, fl_net_plan *plan) {
+    memset(plan, 0, sizeof *plan);
+    fl_strlcpy(plan->ip, pc->ip, sizeof plan->ip);
+    plan->prefix = pc->prefix > 0 ? pc->prefix : 32;
+    fl_strlcpy(plan->ipv6, pc->ipv6, sizeof plan->ipv6);
+    plan->mtu = pc->mtu > 0 ? pc->mtu : FL_VPN_DEFAULT_MTU;
+    plan->full = full;
+    fl_strlcpy(plan->endpoint, node->ip ? node->ip : "", sizeof plan->endpoint);
+    const fl_strlist *r4 = full ? &pc->route_full : &pc->route_split;
+    const fl_strlist *r6 = full ? &pc->v6_full : &pc->v6_split;
+    for (int i = 0; i < r4->n; i++) add_norm(&plan->routes4, &plan->routes6, r4->v[i]);
+    for (int i = 0; i < r6->n; i++) add_norm(&plan->routes4, &plan->routes6, r6->v[i]);
+    if (full) {
+        /* a server default route becomes two half-defaults so the original stays */
+        int had_default = fl_strlist_has(&plan->routes4, "0.0.0.0/0");
+        if (had_default || plan->routes4.n == 0) {
+            fl_strlist keep = {0};
+            for (int i = 0; i < plan->routes4.n; i++)
+                if (strcmp(plan->routes4.v[i], "0.0.0.0/0")) fl_strlist_add(&keep, plan->routes4.v[i]);
+            fl_strlist_free(&plan->routes4);
+            plan->routes4 = keep;
+            if (!fl_strlist_has(&plan->routes4, "0.0.0.0/1")) fl_strlist_add(&plan->routes4, "0.0.0.0/1");
+            if (!fl_strlist_has(&plan->routes4, "128.0.0.0/1")) fl_strlist_add(&plan->routes4, "128.0.0.0/1");
+        }
+    }
+    for (int i = 0; i < pc->exclude_route.n; i++) add_norm(&plan->exclude4, NULL, pc->exclude_route.v[i]);
+    for (int i = 0; i < pc->dns.n; i++) add_norm(&plan->dns_hosts4, NULL, pc->dns.v[i]);
+}
+
+/* ------------------------------------------------------------ report thread */
+
+static void *report_thread(void *arg) {
+    fl_vpn *v = arg;
+    int interval = v->opts.report_interval_ms > 0 ? v->opts.report_interval_ms : 60000;
+    pthread_mutex_lock(&v->rep_mu);
+    while (!v->rep_stop) {
+        struct timespec ts;
+        clock_gettime(CLOCK_REALTIME, &ts);
+        ts.tv_sec += interval / 1000;
+        ts.tv_nsec += (long)(interval % 1000) * 1000000L;
+        if (ts.tv_nsec >= 1000000000L) { ts.tv_sec++; ts.tv_nsec -= 1000000000L; }
+        while (!v->rep_stop) {
+            int rc = pthread_cond_timedwait(&v->rep_cv, &v->rep_mu, &ts);
+            if (rc == ETIMEDOUT) break;
+        }
+        if (v->rep_stop) break;
+        pthread_mutex_unlock(&v->rep_mu);
+        fl_resp r;
+        char ip[64];
+        pthread_mutex_lock(&v->mu);
+        fl_strlcpy(ip, v->st.ip, sizeof ip);
+        pthread_mutex_unlock(&v->mu);
+        fl_vpn_lock_client(v);
+        int code = fl_api_vpn_report(v->client, &v->node, v->opts.full, v->pub_b64, ip, "100", &r);
+        fl_vpn_unlock_client(v);
+        fl_resp_free(&r);
+        pthread_mutex_lock(&v->mu);
+        if (code == FL_OK) v->st.reports_ok++; else v->st.reports_failed++;
+        v->st.last_code = code;
+        pthread_mutex_unlock(&v->mu);
+        pthread_mutex_lock(&v->rep_mu);
+    }
+    pthread_mutex_unlock(&v->rep_mu);
+    return NULL;
+}
+
+static void report_stop(fl_vpn *v) {
+    if (!v->rep_running) return;
+    pthread_mutex_lock(&v->rep_mu);
+    v->rep_stop = 1;
+    pthread_cond_broadcast(&v->rep_cv);
+    pthread_mutex_unlock(&v->rep_mu);
+    pthread_join(v->rep_thread, NULL);
+    v->rep_running = 0;
+}
+
+/* ------------------------------------------------------------ teardown */
+
+static void teardown(fl_vpn *v) {
+    if (v->dev_up) {
+        pthread_mutex_lock(&v->mu);
+        v->dev_up = 0;
+        pthread_mutex_unlock(&v->mu);
+        fl_wg_dev_stop(&v->dev);
+    }
+    if (v->resolv.installed) fl_resolv_restore(&v->resolv);
+    free(v->resolv.content);
+    v->resolv.content = NULL;
+    fl_dns_proxy_stop(&v->dns);
+    if (v->net_up) {
+        fl_net_down(&v->net, &v->opts.runner);
+        v->net_up = 0;
+    }
+}
+
+/* ------------------------------------------------------------ connect */
+
+static fl_wg_transport *make_tr(fl_vpn *v, int tcp, char *err, size_t errcap) {
+    if (v->opts.make_transport) return v->opts.make_transport(v->opts.transport_user, tcp, v->node.ip, v->node.vpn_port);
+    return tcp ? fl_wg_tcp_open(v->node.ip, v->node.vpn_port, err, errcap)
+               : fl_wg_udp_open(v->node.ip, v->node.vpn_port, err, errcap);
+}
+
+static int fail(fl_vpn *v, const char *msg) {
+    teardown(v);
+    set_state(v, FL_VPN_ERROR, msg);
+    return -1;
+}
+
+int fl_vpn_connect(fl_vpn *v, const fl_vpn_node *node, const fl_vpn_opts *opts) {
+    char err[256];
+    fl_vpn_disconnect(v);
+    node_free(&v->node);
+    node_copy(&v->node, node);
+    v->opts = *opts;
+    v->opts.otp = NULL;          /* not kept */
+    pthread_mutex_lock(&v->mu);
+    memset(&v->st, 0, sizeof v->st);
+    v->st.state = FL_VPN_CONNECTING;
+    v->st.full = opts->full;
+    fl_strlcpy(v->st.node, node->display_name ? node->display_name : (node->name ? node->name : "?"),
+               sizeof v->st.node);
+    pthread_mutex_unlock(&v->mu);
+
+    if (!node->ip || !*node->ip || node->api_port <= 0 || node->vpn_port <= 0)
+        return fail(v, "gateway has no ip / api_port / vpn_port");
+    if (!opts->skip_priv_check) {
+        if (opts->tun_fd < 0 && fl_net_check_privileges(err, sizeof err)) return fail(v, err);
+        if (!opts->no_dns && fl_dns_check_privileges(opts->resolv_path ? opts->resolv_path : FL_RESOLV_CONF,
+                                                     opts->dns_port ? opts->dns_port : 53, err, sizeof err))
+            return fail(v, err);
+    }
+
+    /* ---- /vpn/ping + /vpn/conn with a fresh keypair */
+    uint8_t priv[32], pub[32];
+    fl_vpn_peer_cfg pc;
+    memset(&pc, 0, sizeof pc);
+    fl_resp r;
+    int code = FL_ERR_STATE;
+    fl_vpn_lock_client(v);
+    fl_api_vpn_ping(v->client, node, &r);      /* best effort: sets node cookies on some servers */
+    fl_resp_free(&r);
+    for (int attempt = 0; attempt < 3; attempt++) {
+        if (opts->wg_rand) {
+            opts->wg_rand(opts->wg_rand_user, priv, 32);
+            priv[0] &= 248; priv[31] = (uint8_t)((priv[31] & 127) | 64);
+            if (fl_x25519_public(priv, pub)) { fl_vpn_unlock_client(v); return fail(v, "key generation failed"); }
+        } else if (fl_x25519_keygen(priv, pub)) {
+            fl_vpn_unlock_client(v);
+            return fail(v, "key generation failed");
+        }
+        char *b64 = fl_base64_encode(pub, 32);
+        fl_strlcpy(v->pub_b64, b64 ? b64 : "", sizeof v->pub_b64);
+        free(b64);
+        fl_vpn_conn_req rq = { opts->full, opts->not_auto, opts->export_id, v->pub_b64, opts->otp };
+        code = fl_api_vpn_conn(v->client, node, &rq, &pc, &r);
+        if (code == FL_CODE_VPN_PUBKEY_DUP) { fl_resp_free(&r); continue; }   /* regenerate and retry */
+        break;
+    }
+    fl_vpn_unlock_client(v);
+    pthread_mutex_lock(&v->mu);
+    v->st.last_code = code;
+    pthread_mutex_unlock(&v->mu);
+    if (code != FL_OK) {
+        if (code == FL_CODE_VPN_NEEDS_MFA) snprintf(err, sizeof err, "the gateway asks for an OTP / MFA code (3002)");
+        else snprintf(err, sizeof err, "/vpn/conn failed (%d): %s", code, r.message ? r.message : "");
+        fl_resp_free(&r);
+        fl_secure_zero(priv, sizeof priv);
+        fl_vpn_peer_cfg_free(&pc);
+        return fail(v, err);
+    }
+    fl_resp_free(&r);
+
+    /* ---- network */
+    fl_net_plan plan;
+    fl_vpn_build_plan(node, &pc, opts->full, &plan);
+    fl_gateway gw;
+    memset(&gw, 0, sizeof gw);
+    if (opts->gateway) gw = *opts->gateway;
+    else fl_read_default_gateway(&gw);
+    pthread_mutex_lock(&v->mu);
+    fl_strlcpy(v->st.ip, plan.ip, sizeof v->st.ip);
+    fl_strlcpy(v->st.ipv6, plan.ipv6, sizeof v->st.ipv6);
+    v->st.prefix = plan.prefix;
+    v->st.mtu = plan.mtu;
+    fl_strlcpy(v->st.identifier, fl_wg_identifier_for(pc.protocol_version), sizeof v->st.identifier);
+    pthread_mutex_unlock(&v->mu);
+    if (fl_net_up(&v->net, &plan, &gw, &v->opts.runner, opts->tun_fd, err, sizeof err)) {
+        fl_net_plan_free(&plan);
+        fl_secure_zero(priv, sizeof priv);
+        fl_vpn_peer_cfg_free(&pc);
+        return fail(v, err);
+    }
+    v->net_up = 1;
+    fl_net_plan_free(&plan);
+
+    /* ---- DNS */
+    if (!opts->no_dns && pc.dns.n) {
+        const char *rpath = opts->resolv_path ? opts->resolv_path : FL_RESOLV_CONF;
+        const char *listen = opts->dns_listen ? opts->dns_listen : "127.0.0.1";
+        fl_dns_cfg dc;
+        memset(&dc, 0, sizeof dc);
+        dc.listen_ip = listen;
+        dc.port = opts->dns_port ? opts->dns_port : 53;
+        dc.all_to_vpn = opts->full || pc.dns_split.n == 0;
+        for (int i = 0; i < pc.dns.n; i++) fl_strlist_add(&dc.vpn_dns, pc.dns.v[i]);
+        for (int i = 0; i < pc.dns_split.n; i++) fl_strlist_add(&dc.split_domains, pc.dns_split.v[i]);
+        size_t len = 0;
+        FILE *f = fopen(rpath, "rb");
+        if (f) {
+            char buf[8192];
+            len = fread(buf, 1, sizeof buf - 1, f);
+            buf[len] = 0;
+            fclose(f);
+            fl_strlist orig = {0};
+            fl_resolv_parse_nameservers(buf, &orig);
+            for (int i = 0; i < orig.n; i++) if (strcmp(orig.v[i], listen)) fl_strlist_add(&dc.local_dns, orig.v[i]);
+            fl_strlist_free(&orig);
+        }
+        int drc = fl_dns_proxy_start(&v->dns, &dc, err, sizeof err);
+        fl_dns_cfg_free(&dc);
+        if (drc) { fl_secure_zero(priv, sizeof priv); fl_vpn_peer_cfg_free(&pc); return fail(v, err); }
+        fl_strlist lst = {0};
+        fl_strlist_add(&lst, listen);
+        drc = fl_resolv_install(&v->resolv, rpath, &lst, &pc.search_domain, err, sizeof err);
+        fl_strlist_free(&lst);
+        if (drc) { fl_secure_zero(priv, sizeof priv); fl_vpn_peer_cfg_free(&pc); return fail(v, err); }
+    }
+
+    /* ---- WireGuard */
+    int proto = opts->protocol >= 0 ? opts->protocol : node->protocol_mode;
+    if (proto < 0 || proto > 2) proto = FL_WG_PROTO_UDP;
+    fl_wg_transport *udp = NULL, *tcp = NULL;
+    err[0] = 0;
+    if (proto != FL_WG_PROTO_TCP) udp = make_tr(v, 0, err, sizeof err);
+    if (proto != FL_WG_PROTO_UDP) tcp = make_tr(v, 1, err, sizeof err);
+    if ((proto == FL_WG_PROTO_UDP && !udp) || (proto == FL_WG_PROTO_TCP && !tcp) || (!udp && !tcp)) {
+        fl_wg_transport_destroy(udp);
+        fl_wg_transport_destroy(tcp);
+        fl_secure_zero(priv, sizeof priv);
+        fl_vpn_peer_cfg_free(&pc);
+        return fail(v, err[0] ? err : "cannot open the WireGuard transport");
+    }
+    fl_wg_peer peer;
+    memset(&peer, 0, sizeof peer);
+    peer.rand_fn = opts->wg_rand;
+    peer.rand_user = opts->wg_rand_user;
+    int prc = fl_wg_peer_init(&peer, priv, pc.server_pub, pc.has_psk ? pc.psk : NULL,
+                              fl_wg_identifier_for(pc.protocol_version));
+    fl_secure_zero(priv, sizeof priv);
+    fl_vpn_peer_cfg_free(&pc);
+    if (prc || fl_wg_dev_start(&v->dev, &peer, v->net.tun_fd, udp, tcp, (fl_wg_proto)proto)) {
+        fl_wg_peer_wipe(&peer);
+        fl_wg_transport_destroy(udp);
+        fl_wg_transport_destroy(tcp);
+        return fail(v, "cannot start the WireGuard data plane");
+    }
+    fl_wg_peer_wipe(&peer);
+    pthread_mutex_lock(&v->mu);
+    v->dev_up = 1;
+    pthread_mutex_unlock(&v->mu);
+
+    int hs_timeout = opts->handshake_timeout_ms > 0 ? opts->handshake_timeout_ms
+                                                    : (proto == FL_WG_PROTO_AUTO ? 12000 : 6000);
+    if (!fl_wg_dev_wait_handshake(&v->dev, hs_timeout)) {
+        fl_wg_stats s;
+        fl_wg_dev_stats(&v->dev, &s);
+        snprintf(err, sizeof err, "WireGuard handshake timeout after %d s%s%s", hs_timeout / 1000,
+                 s.error[0] ? ": " : "", s.error);
+        /* tell the node we are gone (best effort) */
+        fl_vpn_lock_client(v);
+        fl_api_vpn_report(v->client, &v->node, opts->full, v->pub_b64, v->st.ip, "101", &r);
+        fl_vpn_unlock_client(v);
+        fl_resp_free(&r);
+        return fail(v, err);
+    }
+
+    /* ---- connected */
+    v->rep_stop = 0;
+    if (pthread_create(&v->rep_thread, NULL, report_thread, v) == 0) v->rep_running = 1;
+    pthread_mutex_lock(&v->mu);
+    v->st.state = FL_VPN_CONNECTED;
+    v->st.connected_unix = (long long)time(NULL);
+    v->st.error[0] = 0;
+    pthread_mutex_unlock(&v->mu);
+    return 0;
+}
+
+void fl_vpn_disconnect(fl_vpn *v) {
+    pthread_mutex_lock(&v->mu);
+    fl_vpn_state s = v->st.state;
+    pthread_mutex_unlock(&v->mu);
+    int active = v->dev_up || v->net_up || v->dns.running || v->resolv.installed || v->rep_running;
+    if (!active) {
+        if (s == FL_VPN_CONNECTED || s == FL_VPN_CONNECTING || s == FL_VPN_DISCONNECTING)
+            set_state(v, FL_VPN_DISCONNECTED, NULL);
+        return;
+    }
+    set_state(v, FL_VPN_DISCONNECTING, NULL);
+    report_stop(v);
+    if (s == FL_VPN_CONNECTED) {
+        fl_resp r;
+        char ip[64];
+        pthread_mutex_lock(&v->mu);
+        fl_strlcpy(ip, v->st.ip, sizeof ip);
+        pthread_mutex_unlock(&v->mu);
+        fl_vpn_lock_client(v);
+        fl_api_vpn_report(v->client, &v->node, v->opts.full, v->pub_b64, ip, "101", &r);
+        fl_vpn_unlock_client(v);
+        fl_resp_free(&r);
+    }
+    teardown(v);
+    set_state(v, FL_VPN_DISCONNECTED, NULL);
+}
