@@ -11,6 +11,8 @@ static const struct { const char *name; void (*fn)(void); } SUITES[] = {
     { "cookies", suite_cookies }, { "api", suite_api }, { "login", suite_login }, { "spoof", suite_spoof },
     { "wg", suite_wg }, { "framing", suite_framing }, { "wgdev", suite_wgdev }, { "vpnapi", suite_vpnapi },
     { "net", suite_net }, { "dns", suite_dns }, { "vpn", suite_vpn },
+    { "f3login", suite_f3login }, { "upstream", suite_upstream }, { "netstack", suite_netstack },
+    { "proxymode", suite_proxymode },
 };
 
 int main(int argc, char **argv) {

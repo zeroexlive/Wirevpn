@@ -67,7 +67,10 @@ add_library(fl_core STATIC
     src/core/fl_netcfg.c
     src/core/fl_dns.c
     src/core/fl_vpn_api.c
-    src/core/fl_vpn.c)
+    src/core/fl_vpn.c
+    src/core/fl_upstream.c
+    src/core/fl_netstack.c
+    src/core/fl_proxy.c)
 target_include_directories(fl_core PUBLIC src/core)
 target_include_directories(fl_core SYSTEM PUBLIC ${FL_OPENSSL_INCLUDE_DIR} ${FL_OPENSSL_COMMON_INCLUDE_DIR}
                                                  ${FL_CURL_INCLUDE_DIR})
@@ -151,15 +154,16 @@ endif()
 if(FL_BUILD_TESTS)
     enable_testing()
     add_executable(fl_tests tests/test_main.c tests/test_crypto.c tests/test_api.c tests/test_login.c
-                            tests/test_wg.c tests/test_vpn.c tests/test_vpn2.c tests/mock_http.c)
+                            tests/test_wg.c tests/test_vpn.c tests/test_vpn2.c tests/test_f3.c tests/mock_http.c)
     target_include_directories(fl_tests PRIVATE tests)
     target_compile_definitions(fl_tests PRIVATE _POSIX_C_SOURCE=200809L _DEFAULT_SOURCE)
     target_link_libraries(fl_tests PRIVATE fl_core)
     fl_warnings(fl_tests)
-    foreach(suite crypto sign util cookies api login spoof wg framing wgdev vpnapi net dns vpn)
+    foreach(suite crypto sign util cookies api login spoof wg framing wgdev vpnapi net dns vpn
+                  f3login upstream netstack proxymode)
         add_test(NAME ${suite} COMMAND fl_tests ${suite})
     endforeach()
-    set_tests_properties(wgdev PROPERTIES TIMEOUT 60)
+    set_tests_properties(wgdev proxymode upstream PROPERTIES TIMEOUT 60)
 
     # Real-secret KAT: only when CORPLINK_SIGN_SECRET is set. Compares the C
     # signer with an independent Python implementation; exits 77 (skipped) otherwise.

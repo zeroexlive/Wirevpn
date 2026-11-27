@@ -16,7 +16,15 @@
  * fl_vpn_lock_client() around its calls, and any other code that uses the
  * same fl_client while a VPN object exists must take it too.
  *
- * PRIVILEGES for a real connect: root, or CAP_NET_ADMIN (TUN/addresses/routes)
+ * PROXY MODE (F3, opts.mode = FL_MODE_PROXY): no TUN, routes, DNS proxy or
+ * resolv.conf. The WireGuard device gets one end of a SOCK_SEQPACKET
+ * socketpair as its "TUN"; a user-space TCP/IP stack on the other end serves
+ * a local SOCKS5/HTTP proxy (fl_proxy.h). Needs no privileges.
+ *
+ * UPSTREAM PROXY (F3, config upstream_proxy): node HTTPS and the
+ *  WireGuard TCP transport go through it; UDP and AUTO are forced to TCP.
+ *
+ * PRIVILEGES for a real TUN-mode connect: root, or CAP_NET_ADMIN (TUN/addresses/routes)
  * + CAP_NET_BIND_SERVICE (DNS on :53) + write access to /etc (resolv.conf).
  * The checks run first and fail with a clear message. The test hooks in
  * fl_vpn_opts replace every privileged piece. */
@@ -28,6 +36,7 @@
 #include "fl_api.h"
 #include "fl_dns.h"
 #include "fl_netcfg.h"
+#include "fl_proxy.h"
 #include "fl_vpn_api.h"
 #include "fl_wg_dev.h"
 
@@ -44,6 +53,10 @@ const char *fl_vpn_state_str(fl_vpn_state s);
 typedef fl_wg_transport *(*fl_vpn_transport_fn)(void *user, int tcp, const char *host, int port);
 
 typedef struct fl_vpn_opts {
+    int mode;                 /* FL_MODE_TUN (kernel TUN, root) or FL_MODE_PROXY (local SOCKS5/HTTP, no root) */
+    const char *proxy_listen; /* proxy mode: NULL -> 127.0.0.1 */
+    int proxy_port;           /* proxy mode: 0 -> ephemeral (tests); the UI passes the config value */
+    int proxy_direct;         /* proxy mode, Split: non-VPN destinations go direct */
     int full;                 /* 0 Split, 1 Full */
     int protocol;             /* -1 = node's protocol_mode; else fl_wg_proto */
     const char *otp;          /* MFA code for /vpn/conn (after a 3002 answer) */
@@ -82,6 +95,12 @@ typedef struct fl_vpn_status {
     char proto[8];            /* "UDP" / "TCP" */
     char identifier[48];
     long long connected_unix;
+    int mode;                 /* FL_MODE_TUN / FL_MODE_PROXY */
+    int proxy_port;           /* proxy mode: bound port */
+    char proxy_listen[64];
+    fl_proxy_stats proxy;
+    char upstream[160];       /* "direct" or "socks5 127.0.0.1:10808" */
+    int forced_tcp;           /* UDP replaced by WG-over-TCP because of the upstream proxy */
     int reports_ok, reports_failed;
     fl_wg_stats wg;
 } fl_vpn_status;
@@ -100,6 +119,10 @@ typedef struct fl_vpn {
     int net_up;
     fl_dns_proxy dns;
     fl_resolv_backup resolv;
+    /* proxy mode */
+    fl_proxy *proxy;
+    int pkt_fd;                        /* our end of the packet socketpair (WireGuard side) */
+    char sign_token[256];              /* last /vpn/conn data.sign_token */
     /* report thread */
     pthread_t rep_thread;
     int rep_running;
