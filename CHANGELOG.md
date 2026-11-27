@@ -33,6 +33,10 @@
   - a headless CUI test using the software renderer;
   - an opt-in real-secret KAT.
 
+- The CUI window links against the system `libX11.so.6` by full path. Xlib
+  headers are found in `/workspace/tools/x11` or via `-DFL_X11_INCLUDE_DIR`.
+  Without them the screens still build and `main.c` is compile-checked.
+
 ### Fixed (in the uncompiled first draft of the core)
 - `fl_http.c` and `fl_http_curl.c` were missing `<stdio.h>`/`<stdlib.h>`
   includes, and `fl_config.c` had a shadowed variable.

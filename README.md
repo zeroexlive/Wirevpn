@@ -87,7 +87,10 @@ for the window: Xlib headers + libX11. CUI v1.4.0 is fetched with
 FetchContent.
 
 In this workspace (zig cc, no dev symlinks, so the libraries are linked by
-full path):
+full path). The Xlib headers come from the Debian trixie packages
+`libx11-dev 2:1.8.12-1` and `x11proto-dev 2024.1-1`, unpacked with `dpkg -x`
+into `/workspace/tools/x11` (CMake looks there by default). The library
+itself is the system `libX11.so.6`.
 
 ```sh
 export PATH=/workspace/tools/cmake-venv/bin:$PATH

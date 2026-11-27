@@ -75,6 +75,7 @@ if(FL_BUILD_GUI)
     find_library(FL_X11_LIB NAMES X11 libX11.so.6 PATHS ${FL_LIBDIRS})
     if(FL_X11_INCLUDE_DIR AND FL_X11_LIB)
         set(FL_GUI_WINDOW ON)
+        set(CUI_WITH_APP ON CACHE BOOL "" FORCE)
         # Pre-seed FindX11 so CUI's find_package(X11 REQUIRED) uses the full paths.
         set(X11_X11_INCLUDE_PATH ${FL_X11_INCLUDE_DIR} CACHE PATH "" FORCE)
         set(X11_X11_LIB ${FL_X11_LIB} CACHE FILEPATH "" FORCE)
