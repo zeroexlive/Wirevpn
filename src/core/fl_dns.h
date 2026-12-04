@@ -14,8 +14,13 @@
  * /etc/resolv.conf needs root. fl_dns_check_privileges() reports what is
  * missing. The paths and the port are parameters so tests run unprivileged.
  *
- * Limitations: UDP only (no TCP fallback for truncated answers); the
- * dynamic-domain route learning and central_dns bloom filters are not done. */
+ * The proxy serves both UDP and TCP on the same port (length-prefixed
+ * messages, forwarded to the chosen upstream over TCP). When an answer for
+ * a split domain carries A records, the optional on_learned callback is
+ * invoked with those addresses (dynamic-domain route learning: the caller
+ * routes them into the tunnel, e.g. with fl_net_add_route).
+ *
+ * Limitations: central_dns bloom filters are not done (format unknown). */
 #ifndef FL_DNS_H
 #define FL_DNS_H
 
@@ -54,8 +59,17 @@ int fl_dns_qname(const uint8_t *msg, size_t n, char *out, size_t cap);
 /* 1 when name equals one of the domains or is a sub-domain of one
  * (case-insensitive; leading "." or "*." on a domain is ignored) */
 int fl_dns_domain_match(const char *name, const fl_strlist *domains);
+/* A records of a DNS answer as dotted strings; returns how many were stored
+ * (at most max), -1 when the message is malformed. */
+int fl_dns_answer_a_records(const uint8_t *msg, size_t n, char ips[][64], int max);
 
 /* ------------------------------------------------------------ proxy */
+
+/* dynamic-domain route learning: A records learned for a split domain.
+ * Called from the proxy thread; ips are dotted strings, valid only for
+ * the duration of the call. */
+typedef void (*fl_dns_learned_fn)(void *user, const char *qname,
+                                  const char *const *ips, int nips);
 
 typedef struct fl_dns_cfg {
     const char *listen_ip;     /* "127.0.0.1" */
@@ -65,6 +79,12 @@ typedef struct fl_dns_cfg {
     fl_strlist split_domains;
     int all_to_vpn;            /* Full mode, or no split list */
     int upstream_port;         /* 0 -> 53 (tests use a high port) */
+    int upstream_port_vpn;     /* 0 -> upstream_port (tests: split upstreams
+                                  on one loopback address, different ports) */
+    int upstream_port_local;   /* 0 -> upstream_port */
+    int no_tcp;                /* 1 = UDP only (default: also serve TCP) */
+    fl_dns_learned_fn on_learned;
+    void *on_learned_user;
 } fl_dns_cfg;
 
 typedef struct fl_dns_pending {
@@ -73,17 +93,36 @@ typedef struct fl_dns_pending {
     uint8_t client_addr[32];   /* struct sockaddr_storage prefix (sockaddr_in/in6) */
     unsigned client_len;
     long long t_ms;
+    char qname[256];
 } fl_dns_pending;
+
+#define FL_DNS_TCP_MAX_CLIENTS 8
+#define FL_DNS_TCP_MSG_MAX 16384
+#define FL_DNS_TCP_TIMEOUT_MS 5000
+
+typedef struct fl_dns_tcp_client {
+    int fd;                    /* client connection, -1 = free slot */
+    int ufd;                   /* upstream connection, -1 = none */
+    int state;                 /* internal */
+    uint8_t *buf;              /* message being read / written (2-byte len + msg) */
+    size_t have, want, sent;
+    long long deadline_ms;
+    char qname[256];
+} fl_dns_tcp_client;
 
 typedef struct fl_dns_proxy {
     pthread_t thread;
     int running;
     volatile int stop;
-    int lfd, ufd;              /* listen socket, upstream socket */
+    int lfd, ufd;              /* UDP listen socket, UDP upstream socket */
+    int tfd;                   /* TCP listen socket, -1 = TCP unavailable/off */
+    char tcp_error[128];       /* why TCP is unavailable, when tfd < 0 */
     fl_dns_cfg cfg;
     fl_dns_pending pend[256];
+    fl_dns_tcp_client tcp[FL_DNS_TCP_MAX_CLIENTS];
     uint16_t next_id;
     uint64_t queries, to_vpn, to_local;
+    uint64_t tcp_queries, learned;   /* learned = on_learned invocations */
 } fl_dns_proxy;
 
 /* Choose an upstream for a name: returns the server string (borrowed) or NULL */

@@ -24,8 +24,8 @@ an upstream SOCKS5/HTTP proxy (e.g. v2ray -> FeiLian -> target).
 | Request signing (`Sign: v1;…`, HKDF + HMAC-SHA256, rules from `signing_config` or the local defaults 510/542) | done; needs the root secret, see below |
 | Tenant TLS: custom CA from `self_signed_cert`, key pin from `public_key` (PEM key/cert or `sha256//`) | done; the pin format is unverified |
 | Login state machine on `next.action`: password (AES), LDAP, RADIUS + challenge, TOTP, SMS/e-mail code, 2FA (`mobile`, `email`, `otp`, `password`), SelectUser, ChangeInitPassword / ForgetPassword (+ skip), OpenWebview, GoToLink | done |
-| QR-code login, third-party SSO (PKCE helpers are in place) | TODO hooks (`fl_login_qr_start`, `fl_login_sso_start`) |
-| EULA check/sign after login | TODO (see open questions) |
+| QR-code login, third-party SSO with PKCE | implemented (polling flows, window + TUI); response schemas unverified against a live tenant, QR shown as link + copy (no graphical QR rendering) |
+| EULA check/sign after login | implemented, tolerant parsing, never blocks login; schemas unverified against a live tenant |
 | Gateway list (`/api/vpn/list`) | done |
 | Logout (`/api/logout?logout_all=false&code=…`) | done |
 | CUI window: company code, adaptive login, MFA/OTP, gateway table, background worker | done |
@@ -34,15 +34,17 @@ an upstream SOCKS5/HTTP proxy (e.g. v2ray -> FeiLian -> target).
 | **F2** WireGuard Noise_IKpsk2 (CorpLink `v2` identifier or stock), PSK, MAC1/MAC2 + cookie replies, transport keys, replay window, rekey/keepalive timers (persistent keepalive 25 s) | done, known-answer + two-endpoint tests |
 | **F2** Transports: UDP, WG-over-TCP (LE u32 framing), AUTO (UDP, switch on handshake/session timeout) | done, tested over socketpairs |
 | **F2** TUN `utun` (TUNSETIFF) + `ip` shell-outs: MTU, address, split/full routes, gateway-protected routes, rollback on failure | commands unit-tested (recorded); real TUN only compile-tested |
-| **F2** DNS proxy on 127.0.0.1:53 (split domains -> `vpn_dns`), `/etc/resolv.conf` rewrite + restore (incl. symlinks) | tested on unprivileged ports / temp files |
+| **F2** DNS proxy on 127.0.0.1:53, UDP + TCP (split domains -> `vpn_dns`, dynamic-domain route learning from answers), `/etc/resolv.conf` rewrite + restore (incl. symlinks) | tested on unprivileged ports / temp files |
 | **F2** `/vpn/report` type 100 every 60 s, type 101 on disconnect | done, tested |
 | **F2** CUI Connect/Disconnect + live status panel; TUI connect/status/disconnect | done; window path tested headless |
 | **F3** Selectable reported OS: Windows (default) / macOS / Android, each a coherent profile (UA, os, os_version, os_release, brand, model, soc, build number, device-name style, query-parameter set); config `spoof.os` + selector on the company-code and login screens; `--os` in the TUI | done; leak test runs for every profile |
 | **F3** Login flow: company code -> e-mail + password (default `account_type` `email`) -> MFA if demanded -> VPN home; wire details from the reference client (no query on 3.2.16 login calls, double envelope, `main` = signed in, `admin-csrf-token`, Origin/Referer, VPN OTP pre-verify, `/vpn/conn` body with `sign_token`) | done, mock-transport tests |
-| **F3** Proxy mode: local SOCKS5 (CONNECT) + HTTP (CONNECT and plain forward) on a configurable port, user-space IPv4 TCP/UDP stack, tunnel DNS for split domains, Split = VPN routes through the tunnel + the rest direct; no root | done; end-to-end test through an in-test WireGuard gateway |
+| **F3** Proxy mode: local SOCKS5 (CONNECT + UDP ASSOCIATE) + HTTP (CONNECT and plain forward) on a configurable port, user-space IPv4/IPv6 TCP/UDP stack, tunnel DNS for split domains, Split = VPN routes through the tunnel + the rest direct; no root | done; end-to-end test through an in-test WireGuard gateway |
 | **F3** Upstream proxy (`upstream_proxy`, socks5/http, optional auth) for tenant/node HTTPS and the WG-over-TCP transport; UDP/AUTO forced to TCP | done; dialers tested against mock SOCKS5/HTTP proxies |
-| **F3** Proxy mode limits: no IPv6 through the tunnel, no UDP relay (SOCKS5 UDP ASSOCIATE), no IP fragments, no SACK/window scaling/congestion control | not implemented (see "Proxy mode") |
-| Vendor extras: 0x81 detect-ping ranking, MTU probing, server-pushed route/DNS changes, dynamic-domain routes, central DNS, SPA knock, auto-disconnect policies, DNS over TCP | not implemented (packet codec for 0x81 only) |
+| **F3** Proxy mode: IPv6 through the tunnel, SOCKS5 UDP ASSOCIATE relay, IP fragment reassembly + outbound fragmentation, TCP SACK/window scaling/Reno congestion control | done, end-to-end tests through the in-test gateway |
+| Vendor extras: 0x81 detect ping (sent on connect + each report, RTT/loss stats, ranking helper), MTU probing helpers, server-pushed route/DNS/MTU changes from report replies, dynamic-domain route learning from DNS answers, DNS over TCP | done; central DNS bloom filters, SPA knock and auto-disconnect policies not implemented (wire format/policy unknown, needs live tenant/spec) |
+| CI (`.github/workflows/ci.yml`: GUI+TUI build, ctest) | written; may need to be added by hand if the GitHub App lacks workflow-file permission |
+| License | none yet (owner decision) |
 
 ## Reported OS: selectable, and no real system information is sent
 
@@ -130,12 +132,13 @@ calls and the TOTP-secret storage (the user can still type the OTP).
 TUI) exposes the tunnel as a local proxy instead of a TUN device:
 
 - One port (`proxy_port`, default 1080; `proxy_listen`, default 127.0.0.1)
-  speaks **SOCKS5** (no auth, CONNECT; IPv4, IPv6 and domain targets) and
-  **HTTP** (`CONNECT host:port`, plus plain `GET http://…` forwarding with
-  `Connection: close`).
+  speaks **SOCKS5** (no auth, CONNECT and UDP ASSOCIATE; IPv4, IPv6 and
+  domain targets) and **HTTP** (`CONNECT host:port`, plus plain
+  `GET http://…` forwarding with `Connection: close`).
 - No TUN, no routes, no resolv.conf, no privileges. The WireGuard device
-  writes its packets into a socketpair; a small user-space IPv4 TCP/UDP stack
-  (`fl_netstack`) on the other end owns the tunnel address from `/vpn/conn`.
+  writes its packets into a socketpair; a small user-space IPv4/IPv6 TCP/UDP
+  stack (`fl_netstack`) on the other end owns the tunnel addresses from
+  `/vpn/conn`.
 - Routing: Full mode sends everything through the tunnel. Split mode sends
   destinations inside the gateway's routes (and the VPN DNS servers) through
   the tunnel and opens everything else directly from this host
@@ -148,13 +151,13 @@ Use it with e.g. `curl --socks5-hostname 127.0.0.1:1080 http://intranet/`,
 `curl -x http://127.0.0.1:1080 …`, a browser's SOCKS setting, or
 `ALL_PROXY=socks5h://127.0.0.1:1080`.
 
-What the user-space stack does not do (stubbed / out of scope): IPv6 inside
-the tunnel (IPv6 targets can only go direct), UDP relaying for apps (SOCKS5
-UDP ASSOCIATE answers "command not supported"; only the built-in DNS uses
-UDP), IP fragment reassembly, SACK, window scaling (64 KiB window), timestamps,
-congestion control beyond the peer window, ICMP. Throughput is therefore
-lower than TUN mode on long-latency links. The listener has no
-authentication: keep it on 127.0.0.1.
+The stack does IPv6 through the tunnel (when `/vpn/conn` hands out an IPv6
+address), SOCKS5 UDP relaying with the same tunnel/direct routing as CONNECT,
+bounded IP fragment reassembly and outbound fragmentation, and TCP with
+SACK, window scaling (256 KiB receive buffer) and Reno-style congestion
+control. Remaining limits: SOCKS UDP `FRAG != 0` datagrams are dropped,
+tunnel DNS is IPv4 A-record based (no AAAA), no TCP timestamps, no ICMP.
+The listener has no authentication: keep it on 127.0.0.1.
 
 ## Chaining through an upstream proxy (F3)
 
@@ -431,7 +434,8 @@ same choices.
 - `proxymode` (F3): `fl_vpn_connect` in proxy mode through an in-test
   WireGuard gateway that runs a fake TCP server and DNS: SOCKS5 to an IP and
   to a split-domain name (tunnel DNS), HTTP CONNECT, plain HTTP forwarding,
-  a direct connection outside the routes, UDP ASSOCIATE refused; no `ip`
+  a direct connection outside the routes, UDP ASSOCIATE relay (tunnel +
+  direct, stranger rejection), IPv6 CONNECT/UDP through the tunnel; no `ip`
   command is ever run and no privilege check applies; VPN OTP pre-verify and
   `sign_token`; then a second connect with `upstream_proxy` set that must ask
   for the TCP transport.

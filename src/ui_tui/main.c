@@ -208,6 +208,64 @@ static void connect_flow(fl_vpn *v, fl_client *c) {
     fl_vpn_list_free(&vl);
 }
 
+/* QR waiting loop: show the link, poll every 2 s, Enter/q cancels,
+ * r fetches a fresh code. Synchronous like the rest of the TUI. */
+static void qr_wait(fl_login *l) {
+    char shown[1024] = "";
+    while (l->step == FL_STEP_QR && !g_quit) {
+        if (l->qr_url && strcmp(shown, l->qr_url)) {
+            printf(BOLD "Scan with the FeiLian app:" RST "\n  %s\n", l->qr_url);
+            fl_strlcpy(shown, l->qr_url, sizeof shown);
+        }
+        show_msg(l);
+        l->message[0] = 0;
+        printf(DIM "(waiting for scan; Enter/q to cancel, r for a new code)" RST "\n");
+        fflush(stdout);
+        if (stdin_ready(2000)) {
+            char line[64];
+            if (!fgets(line, sizeof line, stdin)) { g_quit = 1; return; }
+            line[strcspn(line, "\r\n")] = 0;
+            if (!line[0] || !strcmp(line, "q")) { fl_login_back(l); return; }
+            if (!strcmp(line, "r")) { fl_login_qr_refresh(l); continue; }
+        } else {
+            fl_login_qr_poll(l);
+        }
+    }
+}
+
+/* SSO waiting loop: show the link, poll every 1 s; paste a
+ * corplink:// callback URL, or Enter/q to cancel. */
+static void sso_wait(fl_login *l) {
+    char shown[1024] = "";
+    while (l->step == FL_STEP_SSO && !g_quit) {
+        if (l->sso_url && strcmp(shown, l->sso_url)) {
+            printf(BOLD "Open in your browser:" RST "\n  %s\n", l->sso_url);
+            fl_strlcpy(shown, l->sso_url, sizeof shown);
+        }
+        show_msg(l);
+        l->message[0] = 0;
+        printf(DIM "(waiting for browser sign-in; paste callback URL, or Enter/q to cancel)" RST "\n");
+        fflush(stdout);
+        if (stdin_ready(1000)) {
+            char line[1024];
+            if (!fgets(line, sizeof line, stdin)) { g_quit = 1; return; }
+            line[strcspn(line, "\r\n")] = 0;
+            if (!line[0] || !strcmp(line, "q")) { fl_login_back(l); return; }
+            fl_login_sso_callback_url(l, line);
+            fl_secure_zero(line, sizeof line);
+        } else if (l->poll_active) {
+            fl_login_sso_poll(l);
+        } else {
+            /* no poll token: only a pasted callback can finish this */
+            char line[1024];
+            if (ask("Callback URL (empty to cancel)", line, sizeof line, 0)) { g_quit = 1; return; }
+            if (!line[0]) { fl_login_back(l); return; }
+            fl_login_sso_callback_url(l, line);
+            fl_secure_zero(line, sizeof line);
+        }
+    }
+}
+
 static void status_loop(fl_vpn *v) {
     printf(DIM "(live status; press Enter to return)" RST "\n");
     while (!g_quit) {
@@ -285,7 +343,13 @@ int main(int argc, char **argv) {
     if (cfg.company.domain) fl_login_start(&l);
 
     char a[256], b[256], t[64];
+    int eula_done = 0;
     for (;;) {
+        if (l.step == FL_STEP_DONE && !eula_done) {
+            fl_login_eula_check(&l);   /* best effort; never blocks sign-in */
+            eula_done = 1;
+        }
+        if (l.step != FL_STEP_DONE) eula_done = 0;
         show_msg(&l);
         l.message[0] = 0;
         switch (l.step) {
@@ -308,7 +372,7 @@ int main(int argc, char **argv) {
             fl_login_method ms[FL_METHOD_COUNT];
             int n = 0;
             for (int m = 0; m < FL_METHOD_COUNT; m++)
-                if (l.method_enabled[m] && m != FL_METHOD_QR && m != FL_METHOD_SSO) {
+                if (l.method_enabled[m]) {
                     ms[n] = (fl_login_method)m;
                     names[n++] = fl_login_method_name((fl_login_method)m);
                 }
@@ -319,6 +383,19 @@ int main(int argc, char **argv) {
             if (k < 0) break;
             if (k == n) { l.step = FL_STEP_NEED_COMPANY; break; }
             fl_login_method m = ms[k];
+            if (m == FL_METHOD_QR) { fl_login_qr_start(&l); break; }
+            if (m == FL_METHOD_SSO) {
+                const char *alias = l.sso_alias_count ? l.sso_aliases[0] : NULL;
+                if (l.sso_alias_count > 1) {
+                    int ak = choose("SSO provider", (const char *const *)l.sso_aliases,
+                                    l.sso_alias_count);
+                    if (ak == -1) goto out;
+                    if (ak < 0) break;
+                    alias = l.sso_aliases[ak];
+                }
+                fl_login_sso_start(&l, alias);
+                break;
+            }
             /* primary path: e-mail + password */
             const char *type = "email";
             if (l.account_type_count) {
@@ -384,6 +461,12 @@ int main(int argc, char **argv) {
         case FL_STEP_WEBVIEW:
             printf("Open this page in a browser, then sign in again:\n  %s\n", l.link ? l.link : "");
             fl_login_back(&l);
+            break;
+        case FL_STEP_QR:
+            qr_wait(&l);
+            break;
+        case FL_STEP_SSO:
+            sso_wait(&l);
             break;
         case FL_STEP_ERROR:
             fl_login_back(&l);

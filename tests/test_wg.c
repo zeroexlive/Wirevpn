@@ -285,6 +285,36 @@ void suite_wg(void) {
     CHECK_INT(seq, 7);
     CHECK_INT(fl_wg_detect_parse(ping, 20, &dt, &seq), -1);
     CHECK_INT(fl_wg_msg_type(ping, 24), FL_WG_MSG_DETECT);
+
+    /* detect tracker: RTT, loss on supersede, unmatched replies */
+    fl_wg_detect_tracker tr;
+    fl_wg_detect_tracker_init(&tr, 100);
+    CHECK_INT(fl_wg_detect_tracker_avg_rtt_ms(&tr), -1);
+    CHECK_INT(fl_wg_detect_tracker_ping(&tr, 1000, 1700000000ULL, 0, ping), 100);
+    CHECK_INT(fl_wg_detect_tracker_consume(&tr, ping, 24, 1040), 1);
+    CHECK_INT(tr.last_rtt_ms, 40);
+    CHECK_INT(fl_wg_detect_tracker_consume(&tr, ping, 24, 1050), -1);   /* duplicate */
+    fl_wg_detect_tracker_ping(&tr, 2000, 1700000000ULL, 0, ping);        /* seq 101, never answered */
+    fl_wg_detect_tracker_ping(&tr, 3000, 1700000000ULL, 0, ping);        /* seq 102 supersedes */
+    CHECK_INT(tr.lost, 1);
+    CHECK_INT(fl_wg_detect_tracker_consume(&tr, ping, 24, 3060), 1);
+    CHECK_INT(fl_wg_detect_tracker_avg_rtt_ms(&tr), 50);
+    CHECK_INT(tr.min_rtt_ms, 40);
+    CHECK_INT(tr.max_rtt_ms, 60);
+
+    /* ranking: live before silent, then loss, then RTT */
+    fl_wg_detect_tracker cand[4];
+    for (int i = 0; i < 4; i++) fl_wg_detect_tracker_init(&cand[i], 1);
+    cand[0].sent = 4; cand[0].received = 4; cand[0].rtt_sum_ms = 400;   /* 100 ms, no loss */
+    cand[1].sent = 4; cand[1].received = 3; cand[1].lost = 1; cand[1].rtt_sum_ms = 30;
+    cand[2].sent = 4; cand[2].received = 0; cand[2].lost = 4;            /* silent */
+    cand[3].sent = 4; cand[3].received = 4; cand[3].rtt_sum_ms = 80;    /* 20 ms, no loss */
+    int order[4];
+    fl_wg_detect_rank(cand, 4, order);
+    CHECK_INT(order[0], 3);
+    CHECK_INT(order[1], 0);
+    CHECK_INT(order[2], 1);
+    CHECK_INT(order[3], 2);
 }
 
 /* ------------------------------------------------------------ suite: framing */
@@ -390,7 +420,9 @@ static void gw_poll(gw_side *g, int ms) {
         while ((n = g->tr->recv(g->tr, buf, sizeof buf)) > 0) {
             long long now = fl_mono_ms();
             int ty = fl_wg_msg_type(buf, (size_t)n);
-            if (ty == FL_WG_MSG_INITIATION) {
+            if (ty == FL_WG_MSG_DETECT) {
+                g->tr->send(g->tr, buf, (size_t)n);   /* echo the detect ping back */
+            } else if (ty == FL_WG_MSG_INITIATION) {
                 uint8_t r[FL_WG_RESPONSE_LEN];
                 if (fl_wg_consume_initiation(&g->peer, now, buf, (size_t)n) == 0 &&
                     fl_wg_create_response(&g->peer, now, r) == 0) {
@@ -460,6 +492,13 @@ static int dev_roundtrip(fl_wg_proto proto, int stream) {
     CHECK_INT(st.using_tcp, proto == FL_WG_PROTO_UDP ? 0 : 1);
     if (proto == FL_WG_PROTO_AUTO) CHECK(st.proto_switches >= 1);
     CHECK(st.wire_tx > 148);
+    /* 0x81 detect ping through the device, echoed by the gateway */
+    CHECK_INT(fl_wg_dev_send_detect_ping(d), 0);
+    gw_poll(&g, 300);
+    fl_wg_dev_stats(d, &st);
+    CHECK_INT(st.detect_sent, 1);
+    CHECK_INT(st.detect_received, 1);
+    CHECK(st.detect_last_rtt_ms >= 0);
     fl_wg_dev_stop(d);
     free(d);
     fl_wg_transport_destroy(g.tr);

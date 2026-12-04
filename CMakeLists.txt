@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(corplink_c VERSION 0.1.0 DESCRIPTION "Clean-room FeiLian/CorpLink client (C, CUI)" LANGUAGES C)
+project(corplink_c VERSION 0.3.0 DESCRIPTION "Clean-room FeiLian/CorpLink client (C, CUI)" LANGUAGES C)
 
 option(FL_BUILD_GUI   "Build the CUI window front-end (X11; needs X11 headers)" ON)
 option(FL_BUILD_TUI   "Build the optional ANSI/termios terminal front-end" OFF)

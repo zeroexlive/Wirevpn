@@ -211,6 +211,29 @@ void suite_vpnapi(void) {
     CHECK_STR(mock_header(&m.reqs[0], "jwt-token"), "jwtABC");
     CHECK(mock_header(&m.reqs[0], "Sign") == NULL);       /* no default rule for /vpn/report */
     teardown(&cfg, &c, &m);
+
+    /* --- server-pushed setting merge: present keys replace, absent keep */
+    memset(&pc, 0, sizeof pc);
+    pc.mtu = 1380;
+    fl_strlist_add(&pc.dns, "10.0.0.53");
+    fl_strlist_add(&pc.route_split, "10.0.0.0/8");
+    fl_strlist_add(&pc.search_domain, "corp.example");
+    cJSON *upd = cJSON_Parse("{\"vpn_mtu\":1400,\"vpn_dns\":[\"10.0.0.99\"],"
+                             "\"vpn_route_split\":[\"172.16.0.0/12\"],\"unknown_key\":[\"x\"]}");
+    int changed = fl_vpn_peer_cfg_merge_setting(&pc, upd);
+    CHECK_INT(changed, FL_VPN_UPDATE_MTU | FL_VPN_UPDATE_DNS | FL_VPN_UPDATE_ROUTES);
+    CHECK_INT(pc.mtu, 1400);
+    CHECK_INT(pc.dns.n, 1);
+    CHECK_STR(pc.dns.v[0], "10.0.0.99");
+    CHECK_INT(pc.route_split.n, 1);
+    CHECK_STR(pc.route_split.v[0], "172.16.0.0/12");
+    CHECK_STR(pc.search_domain.v[0], "corp.example");   /* absent key: kept */
+    cJSON_Delete(upd);
+    upd = cJSON_Parse("{\"vpn_mtu\":1400}");
+    CHECK_INT(fl_vpn_peer_cfg_merge_setting(&pc, upd), 0);   /* no change */
+    cJSON_Delete(upd);
+    CHECK_INT(fl_vpn_peer_cfg_merge_setting(&pc, NULL), 0);
+    fl_vpn_peer_cfg_free(&pc);
     free(spub_b64);
 }
 
@@ -342,9 +365,40 @@ void suite_net(void) {
     CHECK(rec_index(&rec, "ip route del 10.0.0.0/8 dev utun") >= 0);
     CHECK(rec_index(&rec, "ip addr del 10.200.0.5/24 dev utun") >= 0);
     rec_free(&rec);
+
+    /* dynamic routes learned while connected: add, dedupe, remove, teardown */
+    rec_init(&rec);
+    CHECK_INT(fl_net_up(&st, &plan, &g, &run, sp[0], err, sizeof err), 0);
+    CHECK_INT(fl_net_add_route(&st, &run, "10.50.0.0/16", err, sizeof err), 1);
+    CHECK_INT(fl_net_add_route(&st, &run, "10.50.0.0/16", err, sizeof err), 0);   /* already routed */
+    CHECK_INT(fl_net_add_route(&st, &run, "not-a-route", err, sizeof err), -1);
+    CHECK(rec_index(&rec, "ip route add 10.50.0.0/16 dev utun") >= 0);
+    CHECK_INT(fl_net_remove_route(&st, &run, "10.50.0.0/16", err, sizeof err), 1);
+    CHECK_INT(fl_net_remove_route(&st, &run, "10.50.0.0/16", err, sizeof err), 0); /* not ours anymore */
+    CHECK_INT(fl_net_add_route(&st, &run, "fd01::/64", err, sizeof err), 1);
+    fl_net_down(&st, &run);
+    CHECK(rec_index(&rec, "ip -6 route del fd01::/64 dev utun") >= 0);   /* learned routes are undone */
+    rec_free(&rec);
     close(sp[0]); close(sp[1]);
     fl_net_plan_free(&plan);
     fl_vpn_peer_cfg_free(&pc);
+
+    /* MTU probing helper: binary search to the largest working size */
+    fl_mtu_probe mp;
+    fl_mtu_probe_init(&mp, 576, 1400, 0);
+    int size;
+    while ((size = fl_mtu_probe_next(&mp)) > 0) fl_mtu_probe_report(&mp, size, size <= 1280);
+    CHECK_INT(mp.best, 1280);
+    CHECK(mp.probes <= 16);
+    fl_mtu_probe_init(&mp, 576, 9000, 3);          /* hard probe bound */
+    while ((size = fl_mtu_probe_next(&mp)) > 0) fl_mtu_probe_report(&mp, size, 0);
+    CHECK_INT(mp.probes, 3);
+    CHECK_INT(mp.best, 0);
+    CHECK_INT(fl_mtu_tunnel_for_path(1500, 0, 0), 1440);
+    CHECK_INT(fl_mtu_tunnel_for_path(1500, 1, 1), 1416);
+    CHECK_INT(fl_mtu_tunnel_for_path(600, 0, 0), 576);
+    CHECK_INT(fl_mtu_tcp_mss(1400, 0), 1360);
+    CHECK_INT(fl_mtu_tcp_mss(1400, 1), 1340);
 
     /* privilege check agrees with the effective uid / capabilities */
     char why[256] = "";

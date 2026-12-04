@@ -119,6 +119,16 @@ typedef struct fl_vpn {
     int net_up;
     fl_dns_proxy dns;
     fl_resolv_backup resolv;
+    /* retained /vpn/conn config for server-pushed setting updates, plus the
+     * DNS proxy parameters needed to restart it; net_mu serialises route
+     * changes from the DNS learned-route callback and the report thread */
+    pthread_mutex_t net_mu;
+    fl_vpn_peer_cfg peer_cfg;
+    int peer_cfg_valid;
+    fl_strlist dns_local;
+    char dns_listen_str[64];
+    int dns_port_num;
+    int dns_all_to_vpn;
     /* proxy mode */
     fl_proxy *proxy;
     int pkt_fd;                        /* our end of the packet socketpair (WireGuard side) */

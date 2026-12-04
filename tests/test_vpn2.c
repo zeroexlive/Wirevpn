@@ -79,19 +79,132 @@ static size_t make_query(uint16_t id, const char *name, uint8_t *out) {
     return o;
 }
 
-/* fake upstream: answer one pending query (set QR) */
+/* turn a query into an answer with one A record (10.1.2.3) */
+static size_t make_answer(const uint8_t *q, size_t ql, uint8_t *out) {
+    memcpy(out, q, ql);
+    out[2] |= 0x80;                 /* QR */
+    out[6] = 0; out[7] = 1;         /* ANCOUNT=1 */
+    uint8_t *a = out + ql;
+    a[0] = 0xC0; a[1] = 0x0C;       /* name pointer to the question */
+    a[2] = 0; a[3] = 1;             /* A */
+    a[4] = 0; a[5] = 1;             /* IN */
+    a[6] = a[7] = a[8] = 0; a[9] = 60;
+    a[10] = 0; a[11] = 4;
+    a[12] = 10; a[13] = 1; a[14] = 2; a[15] = 3;
+    return ql + 16;
+}
+
+/* fake upstream: answer one pending query */
 static int upstream_answer(int fd, int ms, char *qname_out, size_t cap) {
     struct pollfd pf = { fd, POLLIN, 0 };
     if (poll(&pf, 1, ms) != 1) return -1;
-    uint8_t buf[512];
+    uint8_t buf[512], ans[512];
     struct sockaddr_storage from;
     socklen_t fl = sizeof from;
     ssize_t r = recvfrom(fd, buf, sizeof buf, 0, (struct sockaddr *)&from, &fl);
     if (r < 12) return -1;
     if (qname_out) fl_dns_qname(buf, (size_t)r, qname_out, cap);
-    buf[2] |= 0x80;
-    sendto(fd, buf, (size_t)r, 0, (struct sockaddr *)&from, fl);
+    size_t al = make_answer(buf, (size_t)r, ans);
+    sendto(fd, ans, al, 0, (struct sockaddr *)&from, fl);
     return 0;
+}
+
+/* loopback preflights: some sandboxes block IP UDP (or loopback aliases),
+ * in which case the proxy portion skips cleanly instead of failing/hanging */
+static int udp_loopback_works(void) {
+    int fd = udp_bind("127.0.0.1", 0);
+    if (fd < 0) return 0;
+    struct sockaddr_in a = { 0 };
+    socklen_t l = sizeof a;
+    getsockname(fd, (struct sockaddr *)&a, &l);
+    int ok = sendto(fd, "x", 1, 0, (struct sockaddr *)&a, sizeof a) == 1;
+    struct pollfd pf = { fd, POLLIN, 0 };
+    ok = ok && poll(&pf, 1, 500) == 1;
+    char b;
+    ok = ok && recv(fd, &b, 1, MSG_DONTWAIT) == 1;
+    close(fd);
+    return ok;
+}
+
+static int tcp_listen_port(int port) {
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    struct sockaddr_in a = { 0 };
+    a.sin_family = AF_INET;
+    a.sin_port = htons((uint16_t)port);
+    inet_pton(AF_INET, "127.0.0.1", &a.sin_addr);
+    int one = 1;
+    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+    if (bind(fd, (struct sockaddr *)&a, sizeof a) < 0 || listen(fd, 4) < 0) { close(fd); return -1; }
+    return fd;
+}
+
+static int read_exact(int fd, uint8_t *buf, size_t n) {
+    size_t have = 0;
+    while (have < n) {
+        struct pollfd pf = { fd, POLLIN, 0 };
+        if (poll(&pf, 1, 2000) != 1) return -1;
+        ssize_t r = recv(fd, buf + have, n - have, 0);
+        if (r <= 0) return -1;
+        have += (size_t)r;
+    }
+    return 0;
+}
+
+static int write_all(int fd, const uint8_t *buf, size_t n) {
+    size_t sent = 0;
+    while (sent < n) {
+        ssize_t w = send(fd, buf + sent, n - sent, MSG_NOSIGNAL);
+        if (w <= 0) return -1;
+        sent += (size_t)w;
+    }
+    return 0;
+}
+
+static int tcp_loopback_works(void) {
+    int lfd = tcp_listen_port(0);
+    if (lfd < 0) return 0;
+    struct sockaddr_in a = { 0 };
+    socklen_t l = sizeof a;
+    getsockname(lfd, (struct sockaddr *)&a, &l);
+    int cfd = socket(AF_INET, SOCK_STREAM, 0);
+    int ok = connect(cfd, (struct sockaddr *)&a, sizeof a) == 0;
+    int sfd = ok ? accept(lfd, NULL, NULL) : -1;
+    ok = ok && sfd >= 0 && write_all(cfd, (const uint8_t *)"x", 1) == 0;
+    char b = 0;
+    ok = ok && read_exact(sfd, (uint8_t *)&b, 1) == 0 && b == 'x';
+    if (sfd >= 0) close(sfd);
+    close(cfd);
+    close(lfd);
+    return ok;
+}
+
+/* fake TCP upstream: accept one connection, answer one query */
+static int tcp_upstream_answer(int lfd, char *qname_out, size_t cap) {
+    struct pollfd pf = { lfd, POLLIN, 0 };
+    if (poll(&pf, 1, 2000) != 1) return -1;
+    int fd = accept(lfd, NULL, NULL);
+    if (fd < 0) return -1;
+    uint8_t hdr[2], buf[512], ans[512];
+    int rc = -1;
+    if (read_exact(fd, hdr, 2) == 0) {
+        size_t ql = ((size_t)hdr[0] << 8) | hdr[1];
+        if (ql <= sizeof buf && read_exact(fd, buf, ql) == 0) {
+            if (qname_out) fl_dns_qname(buf, ql, qname_out, cap);
+            size_t al = make_answer(buf, ql, ans);
+            uint8_t ah[2] = { (uint8_t)(al >> 8), (uint8_t)al };
+            rc = write_all(fd, ah, 2) == 0 && write_all(fd, ans, al) == 0 ? 0 : -1;
+        }
+    }
+    close(fd);
+    return rc;
+}
+
+typedef struct learned_rec { int calls; char qname[256]; char ip[64]; } learned_rec;
+static void on_learned(void *user, const char *qname, const char *const *ips, int nips) {
+    learned_rec *r = user;
+    r->calls++;
+    fl_strlcpy(r->qname, qname, sizeof r->qname);
+    if (nips > 0) fl_strlcpy(r->ip, ips[0], sizeof r->ip);
 }
 
 /* ------------------------------------------------------------ suite: dns */
@@ -168,47 +281,113 @@ void suite_dns(void) {
     free(now);
     unlink(path); unlink(target); rmdir(dir);
 
-    /* proxy: split domains to the VPN server, the rest to the original one */
-    int up_port = free_udp_port("127.0.0.1");
-    int vpn_fd = udp_bind("127.0.0.1", up_port), loc_fd = udp_bind("127.0.0.2", up_port);
+    /* A-record parsing for dynamic-domain route learning */
+    {
+        uint8_t ans[512];
+        size_t al = make_answer(q, make_query(0x1234, "wiki.corp.example", q), ans);
+        char ips[4][64];
+        CHECK_INT(fl_dns_answer_a_records(ans, al, ips, 4), 1);
+        CHECK_STR(ips[0], "10.1.2.3");
+        CHECK_INT(fl_dns_answer_a_records(ans, 10, ips, 4), -1);
+    }
+
+    /* proxy: split domains to the VPN server, the rest to the original one.
+     * Everything on 127.0.0.1 with distinct ports (no loopback aliases);
+     * portions whose transport does not work on this host skip cleanly. */
+    int udp_ok = udp_loopback_works();
+    int tcp_ok = tcp_loopback_works();
+    if (!udp_ok) fprintf(stderr, "dns: UDP loopback unavailable, skipping UDP proxy checks\n");
+    if (!tcp_ok) fprintf(stderr, "dns: TCP loopback unavailable, skipping TCP proxy checks\n");
+    if (!udp_ok && !tcp_ok) {
+        fl_strlist_free(&listen);
+        fl_strlist_free(&search);
+        return;
+    }
+    int vpn_port = free_udp_port("127.0.0.1");
+    int vpn_fd = udp_bind("127.0.0.1", vpn_port);
+    int loc_port = free_udp_port("127.0.0.1");
+    int loc_fd = udp_bind("127.0.0.1", loc_port);
+    int px_port = free_udp_port("127.0.0.1");
+    int vpn_tcp = tcp_ok ? tcp_listen_port(vpn_port) : -1;
+    int loc_tcp = tcp_ok ? tcp_listen_port(loc_port) : -1;
     CHECK(vpn_fd >= 0 && loc_fd >= 0);
-    int px_port = free_udp_port("127.0.0.3");
+    learned_rec learned = {0};
     memset(&dc, 0, sizeof dc);
-    dc.listen_ip = "127.0.0.3";
+    dc.listen_ip = "127.0.0.1";
     dc.port = px_port;
-    dc.upstream_port = up_port;
+    dc.upstream_port_vpn = vpn_port;
+    dc.upstream_port_local = loc_port;
+    dc.on_learned = on_learned;
+    dc.on_learned_user = &learned;
     fl_strlist_add(&dc.vpn_dns, "127.0.0.1");
-    fl_strlist_add(&dc.local_dns, "127.0.0.2");
+    fl_strlist_add(&dc.local_dns, "127.0.0.1");
     fl_strlist_add(&dc.split_domains, "corp.example");
     fl_dns_proxy px;
     CHECK_INT(fl_dns_proxy_start(&px, &dc, err, sizeof err), 0);
     fl_dns_cfg_free(&dc);
-    int cfd = socket(AF_INET, SOCK_DGRAM, 0);
-    struct sockaddr_in pa = { 0 };
-    pa.sin_family = AF_INET;
-    pa.sin_port = htons((uint16_t)px_port);
-    inet_pton(AF_INET, "127.0.0.3", &pa.sin_addr);
+    if (tcp_ok) CHECK(px.tfd >= 0);
     const struct { const char *name; int vpn; uint16_t id; } cases[] = {
         { "wiki.corp.example", 1, 0xBEEF }, { "www.example.org", 0, 0x0102 } };
-    for (int i = 0; i < 2; i++) {
-        ql = make_query(cases[i].id, cases[i].name, q);
-        sendto(cfd, q, ql, 0, (struct sockaddr *)&pa, sizeof pa);
-        char seen[256] = "";
-        CHECK_INT(upstream_answer(cases[i].vpn ? vpn_fd : loc_fd, 2000, seen, sizeof seen), 0);
-        CHECK_STR(seen, cases[i].name);
-        uint8_t ans[512] = {0};
-        struct pollfd pf = { cfd, POLLIN, 0 };
-        CHECK(poll(&pf, 1, 2000) == 1);
-        /* non-blocking: a failed poll above must fail the test, not hang it */
-        ssize_t r = recv(cfd, ans, sizeof ans, MSG_DONTWAIT);
-        CHECK_INT(r, (long)ql);
-        CHECK_INT((ans[0] << 8 | ans[1]), cases[i].id);   /* original transaction id restored */
-        CHECK(ans[2] & 0x80);
+    if (udp_ok) {
+        int cfd = socket(AF_INET, SOCK_DGRAM, 0);
+        struct sockaddr_in pa = { 0 };
+        pa.sin_family = AF_INET;
+        pa.sin_port = htons((uint16_t)px_port);
+        inet_pton(AF_INET, "127.0.0.1", &pa.sin_addr);
+        for (int i = 0; i < 2; i++) {
+            ql = make_query(cases[i].id, cases[i].name, q);
+            sendto(cfd, q, ql, 0, (struct sockaddr *)&pa, sizeof pa);
+            char seen[256] = "";
+            CHECK_INT(upstream_answer(cases[i].vpn ? vpn_fd : loc_fd, 2000, seen, sizeof seen), 0);
+            CHECK_STR(seen, cases[i].name);
+            uint8_t ans[512] = {0};
+            struct pollfd pf = { cfd, POLLIN, 0 };
+            CHECK(poll(&pf, 1, 2000) == 1);
+            /* non-blocking: a failed poll above must fail the test, not hang it */
+            ssize_t r = recv(cfd, ans, sizeof ans, MSG_DONTWAIT);
+            CHECK_INT(r, (long)ql + 16);
+            CHECK_INT((ans[0] << 8 | ans[1]), cases[i].id);   /* original transaction id restored */
+            CHECK(ans[2] & 0x80);
+        }
+        close(cfd);
     }
-    CHECK_INT(px.to_vpn, 1);
-    CHECK_INT(px.to_local, 1);
+    if (tcp_ok) {
+        int cfd = socket(AF_INET, SOCK_STREAM, 0);
+        struct sockaddr_in pa = { 0 };
+        pa.sin_family = AF_INET;
+        pa.sin_port = htons((uint16_t)px_port);
+        inet_pton(AF_INET, "127.0.0.1", &pa.sin_addr);
+        CHECK_INT(connect(cfd, (struct sockaddr *)&pa, sizeof pa), 0);
+        for (int i = 0; i < 2; i++) {   /* two sequential queries, one connection */
+            ql = make_query(cases[i].id, cases[i].name, q);
+            uint8_t hdr[2] = { (uint8_t)(ql >> 8), (uint8_t)ql };
+            CHECK_INT(write_all(cfd, hdr, 2), 0);
+            CHECK_INT(write_all(cfd, q, ql), 0);
+            char seen[256] = "";
+            CHECK_INT(tcp_upstream_answer(cases[i].vpn ? vpn_tcp : loc_tcp, seen, sizeof seen), 0);
+            CHECK_STR(seen, cases[i].name);
+            uint8_t ah[2], ans[512] = {0};
+            CHECK_INT(read_exact(cfd, ah, 2), 0);
+            size_t al = ((size_t)ah[0] << 8) | ah[1];
+            CHECK_INT(al, ql + 16);
+            CHECK_INT(read_exact(cfd, ans, al), 0);
+            CHECK_INT((ans[0] << 8 | ans[1]), cases[i].id);
+            CHECK(ans[2] & 0x80);
+        }
+        close(cfd);
+    }
+    int per = (udp_ok ? 1 : 0) + (tcp_ok ? 1 : 0);
+    CHECK_INT(px.to_vpn, per);
+    CHECK_INT(px.to_local, per);
+    CHECK_INT(px.tcp_queries, tcp_ok ? 2 : 0);
+    /* dynamic-domain learning fired for the split domain only */
+    CHECK_INT(learned.calls, per);
+    CHECK_STR(learned.qname, "wiki.corp.example");
+    CHECK_STR(learned.ip, "10.1.2.3");
     fl_dns_proxy_stop(&px);
-    close(cfd); close(vpn_fd); close(loc_fd);
+    close(vpn_fd); close(loc_fd);
+    if (vpn_tcp >= 0) close(vpn_tcp);
+    if (loc_tcp >= 0) close(loc_tcp);
     fl_strlist_free(&listen);
     fl_strlist_free(&search);
 }

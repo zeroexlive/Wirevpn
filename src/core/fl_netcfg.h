@@ -98,4 +98,42 @@ void fl_net_down(fl_net_state *st, const fl_cmd_runner *r);
 /* open /dev/net/tun and attach `name` (IFF_TUN|IFF_NO_PI); returns fd or -1 */
 int fl_tun_open(const char *name, char *err, size_t errcap);
 
+/* ------------------------------------------------------------ dynamic routes
+ * Routes learned while connected (dynamic-domain DNS answers, server-pushed
+ * route updates): added through the tunnel and recorded so fl_net_down
+ * removes them. Both return 1 when a change was made, 0 when there was
+ * nothing to do (already routed / not one of ours), -1 on error. */
+int fl_net_add_route(fl_net_state *st, const fl_cmd_runner *r, const char *route,
+                     char *err, size_t errcap);
+int fl_net_remove_route(fl_net_state *st, const fl_cmd_runner *r, const char *route,
+                        char *err, size_t errcap);
+
+/* ------------------------------------------------------------ MTU probing
+ * Bounded binary-search helper: the caller probes fl_mtu_probe_next() with
+ * whatever mechanism it has (sized packet + reply, PMTU signal, ...) and
+ * reports the outcome. The vendor's exact probing packets are not in the
+ * spec, so this deliberately does not invent a wire format. */
+typedef struct fl_mtu_probe {
+    int lo;          /* smallest candidate (inclusive) */
+    int hi;          /* largest candidate (inclusive) */
+    int best;        /* largest size known to work, 0 = none yet */
+    int current;     /* size of the probe in flight, 0 = none */
+    int probes;      /* probes reported so far */
+    int max_probes;  /* hard bound */
+    int done;
+} fl_mtu_probe;
+
+/* Candidates are clamped to 576..9000; max_probes <= 0 means 16. */
+void fl_mtu_probe_init(fl_mtu_probe *p, int min_mtu, int max_mtu, int max_probes);
+/* Next size to probe, or 0 when done (best holds the answer). */
+int  fl_mtu_probe_next(fl_mtu_probe *p);
+/* Record the outcome for `size` (usually the value from fl_mtu_probe_next). */
+void fl_mtu_probe_report(fl_mtu_probe *p, int size, int success);
+/* Inner tunnel MTU for a path MTU: subtracts WireGuard overhead
+ * (outer IP+UDP 28 + WG header/tag 32 = 60 for IPv4, 80 for IPv6;
+ * +4 more for WG-over-TCP framing), clamped to 576..9000. */
+int  fl_mtu_tunnel_for_path(int path_mtu, int ipv6_outer, int tcp_transport);
+/* TCP MSS (advmss) for a tunnel MTU: mtu - 40 (IPv4) or mtu - 60 (IPv6). */
+int  fl_mtu_tcp_mss(int mtu, int ipv6_inner);
+
 #endif

@@ -722,6 +722,54 @@ int fl_api_radius_challenge(fl_client *c, const cJSON *fields, const char *usern
     return post_json(c, "/api/v1/login/radius/challenge", b, out);
 }
 
+int fl_api_qr_token(fl_client *c, fl_resp *out) {
+    return fl_api_call_q(c, "GET", FL_HOST_TENANT, "/api/login/token", FL_Q_NONE, NULL, 0, NULL, out);
+}
+
+int fl_api_qr_check(fl_client *c, const char *token, fl_resp *out) {
+    fl_kv q[] = { { "token", token ? token : "" }, { "login_scene", FL_LOGIN_SCENE } };
+    return fl_api_call_q(c, "GET", FL_HOST_TENANT, "/api/login/token/check", FL_Q_NONE, q, 2, NULL, out);
+}
+
+int fl_api_sso_link(fl_client *c, const char *alias_key, const char *code_challenge, fl_resp *out) {
+    fl_kv q[3];
+    int n = 0;
+    q[n++] = (fl_kv){ "code_challenge", code_challenge ? code_challenge : "" };
+    q[n++] = (fl_kv){ "code_challenge_method", "S256" };
+    if (alias_key && *alias_key) q[n++] = (fl_kv){ "alias_key", alias_key };
+    return fl_api_call_q(c, "GET", FL_HOST_TENANT, "/api/tpslogin/link", FL_Q_NONE, q, n, NULL, out);
+}
+
+int fl_api_sso_token_check(fl_client *c, const char *token, fl_resp *out) {
+    cJSON *b = scene_body();
+    cJSON_AddStringToObject(b, "token", token ? token : "");
+    return post_json(c, "/api/tpslogin/token/check", b, out);
+}
+
+int fl_api_sso_callback(fl_client *c, const char *code, const char *state,
+                        const char *alias_key, const char *code_verifier, fl_resp *out) {
+    cJSON *b = scene_body();
+    cJSON_AddStringToObject(b, "code", code ? code : "");
+    cJSON_AddStringToObject(b, "state", state ? state : "");
+    cJSON_AddStringToObject(b, "alias_key", alias_key ? alias_key : "");
+    cJSON_AddStringToObject(b, "code_verifier", code_verifier ? code_verifier : "");
+    return post_json(c, "/api/tpslogin/device/callback", b, out);
+}
+
+int fl_api_agreement_config(fl_client *c, fl_resp *out) {
+    return fl_api_call(c, "GET", FL_HOST_TENANT, "/api/v1/config/agreement", NULL, 0, NULL, out);
+}
+
+int fl_api_agreement_signlist(fl_client *c, fl_resp *out) {
+    return fl_api_call(c, "GET", FL_HOST_TENANT, "/api/v2/agreement/signlist", NULL, 0, NULL, out);
+}
+
+int fl_api_agreement_sign(fl_client *c, const cJSON *body, fl_resp *out) {
+    /* base query parameters, like the other config endpoints; the body is
+     * caller-built because the agreement schema is [U] */
+    return fl_api_call(c, "POST", FL_HOST_TENANT, "/api/v2/agreement/sign", NULL, 0, body, out);
+}
+
 int fl_api_client_config(fl_client *c, fl_resp *out) {
     int rc = fl_api_call(c, "GET", FL_HOST_TENANT, "/api/v1/config/client", NULL, 0, NULL, out);
     if (rc != FL_OK || !cJSON_IsObject(out->data)) return rc;

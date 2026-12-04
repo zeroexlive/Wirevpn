@@ -483,3 +483,72 @@ int fl_wg_detect_parse(const uint8_t *m, size_t n, int *detect_type, uint32_t *s
     }
     return 0;
 }
+
+void fl_wg_detect_tracker_init(fl_wg_detect_tracker *t, uint32_t first_seq) {
+    memset(t, 0, sizeof *t);
+    t->next_seq = first_seq;
+    t->last_rtt_ms = -1;
+    t->min_rtt_ms = -1;
+    t->max_rtt_ms = -1;
+}
+
+uint32_t fl_wg_detect_tracker_ping(fl_wg_detect_tracker *t, long long now_ms,
+                                   uint64_t unix_sec, uint32_t nsec, uint8_t out[24]) {
+    if (t->outstanding) t->lost++;
+    uint32_t seq = t->next_seq++;
+    fl_wg_detect_ping(seq, unix_sec, nsec, out);
+    t->outstanding = 1;
+    t->outstanding_seq = seq;
+    t->sent_ms = now_ms;
+    t->sent++;
+    return seq;
+}
+
+int fl_wg_detect_tracker_consume(fl_wg_detect_tracker *t, const uint8_t *m, size_t n, long long now_ms) {
+    int type = 0;
+    uint32_t seq = 0;
+    int rc = fl_wg_detect_parse(m, n, &type, &seq);
+    if (rc <= 0) return rc;
+    if (!t->outstanding || seq != t->outstanding_seq) return -1;
+    long long rtt = now_ms - t->sent_ms;
+    if (rtt < 0) rtt = 0;
+    t->outstanding = 0;
+    t->received++;
+    t->last_rtt_ms = rtt;
+    if (t->min_rtt_ms < 0 || rtt < t->min_rtt_ms) t->min_rtt_ms = rtt;
+    if (rtt > t->max_rtt_ms) t->max_rtt_ms = rtt;
+    t->rtt_sum_ms += rtt;
+    return 1;
+}
+
+long long fl_wg_detect_tracker_avg_rtt_ms(const fl_wg_detect_tracker *t) {
+    return t->received ? t->rtt_sum_ms / (long long)t->received : -1;
+}
+
+/* <0 when a ranks before b */
+static int detect_cmp(const fl_wg_detect_tracker *a, const fl_wg_detect_tracker *b) {
+    int a_live = a->received > 0, b_live = b->received > 0;
+    if (a_live != b_live) return a_live ? -1 : 1;
+    double a_loss = a->sent ? (double)a->lost / (double)a->sent : 1.0;
+    double b_loss = b->sent ? (double)b->lost / (double)b->sent : 1.0;
+    if (a_loss != b_loss) return a_loss < b_loss ? -1 : 1;
+    long long a_rtt = fl_wg_detect_tracker_avg_rtt_ms(a);
+    long long b_rtt = fl_wg_detect_tracker_avg_rtt_ms(b);
+    if (a_rtt < 0) a_rtt = 1LL << 60;
+    if (b_rtt < 0) b_rtt = 1LL << 60;
+    if (a_rtt != b_rtt) return a_rtt < b_rtt ? -1 : 1;
+    return 0;
+}
+
+void fl_wg_detect_rank(const fl_wg_detect_tracker *t, int n, int *order) {
+    for (int i = 0; i < n; i++) order[i] = i;
+    /* insertion sort: candidate counts are small and stability matters */
+    for (int i = 1; i < n; i++) {
+        int idx = order[i], j = i - 1;
+        while (j >= 0 && detect_cmp(&t[idx], &t[order[j]]) < 0) {
+            order[j + 1] = order[j];
+            j--;
+        }
+        order[j + 1] = idx;
+    }
+}

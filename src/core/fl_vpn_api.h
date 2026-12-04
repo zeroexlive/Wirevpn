@@ -54,6 +54,20 @@ void fl_vpn_peer_cfg_free(fl_vpn_peer_cfg *p);
 /* parse a /vpn/conn `data` object; 0 ok, -1 when required fields are missing */
 int  fl_vpn_peer_cfg_parse(const cJSON *data, fl_vpn_peer_cfg *out, char *err, size_t errcap);
 
+/* Server-pushed setting updates (e.g. a `setting` object arriving after
+ * connect, in a report reply): merge the known setting keys into an existing
+ * peer config. Only keys actually present replace the old values; unknown
+ * keys are ignored, so no wire format is invented here. Returns a bitmask
+ * of what changed. The caller applies the result (routes via
+ * fl_net_add_route/fl_net_remove_route, DNS by restarting the proxy). */
+enum {
+    FL_VPN_UPDATE_MTU    = 1 << 0,
+    FL_VPN_UPDATE_DNS    = 1 << 1,   /* dns and/or dns_split */
+    FL_VPN_UPDATE_ROUTES = 1 << 2,   /* route_split/full, v6_*, exclude_route */
+    FL_VPN_UPDATE_SEARCH = 1 << 3    /* search_domain */
+};
+int fl_vpn_peer_cfg_merge_setting(fl_vpn_peer_cfg *p, const cJSON *setting);
+
 /* GET <node>/vpn/ping (keeps node cookies) */
 int fl_api_vpn_ping(fl_client *c, const fl_vpn_node *n, fl_resp *out);
 /* POST <node>/vpn/conn?<base> {mode, public_key, otp?, export_id, sign_token, not_auto}

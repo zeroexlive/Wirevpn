@@ -129,8 +129,28 @@ static void handle_msg(fl_wg_dev *d, long long now, const uint8_t *m, size_t n) 
         }
         break;
     }
+    case FL_WG_MSG_DETECT:
+        if (fl_wg_detect_tracker_consume(&d->detect, m, n, now) == 1) {
+            pthread_mutex_lock(&d->mu);
+            d->st.detect_received = d->detect.received;
+            d->st.detect_last_rtt_ms = d->detect.last_rtt_ms;
+            pthread_mutex_unlock(&d->mu);
+        }
+        break;
     default:
-        break;   /* 0x81 detect replies and junk are ignored */
+        break;   /* junk is ignored */
+    }
+}
+
+static void send_detect_ping(fl_wg_dev *d, long long now) {
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    uint8_t m[24];
+    fl_wg_detect_tracker_ping(&d->detect, now, (uint64_t)ts.tv_sec, (uint32_t)ts.tv_nsec, m);
+    if (tr_send(d, m, sizeof m) == 0) {
+        pthread_mutex_lock(&d->mu);
+        d->st.detect_sent = d->detect.sent;
+        pthread_mutex_unlock(&d->mu);
     }
 }
 
@@ -201,6 +221,10 @@ static void *dev_thread(void *arg) {
             /* framed transports may hold whole frames already read */
             for (int k = 0; k < 2; k++) if (d->tr[k]) drain_transport(d, k, now);
         }
+        if (d->detect_requested) {
+            d->detect_requested = 0;
+            send_detect_ping(d, now);
+        }
         run_timers(d, now);
         pthread_mutex_lock(&d->mu);
         d->st.wire_tx = (d->tr[0] ? d->tr[0]->tx_bytes : 0) + (d->tr[1] ? d->tr[1]->tx_bytes : 0);
@@ -220,6 +244,8 @@ int fl_wg_dev_start(fl_wg_dev *d, const fl_wg_peer *peer, int tun_fd, fl_wg_tran
     d->proto = proto;
     d->active = (proto == FL_WG_PROTO_TCP || !udp) ? 1 : 0;
     d->st.using_tcp = d->active;
+    fl_wg_detect_tracker_init(&d->detect, 1);
+    d->st.detect_last_rtt_ms = -1;
     if (!d->tr[d->active]) return -1;
     for (int i = 0; i < 3; i++)
         if (!(d->buf[i] = malloc(BUF_CAP))) { for (int j = 0; j < i; j++) free(d->buf[j]); return -1; }
@@ -250,6 +276,13 @@ void fl_wg_dev_stop(fl_wg_dev *d) {
     for (int j = 0; j < 3; j++) { free(d->buf[j]); d->buf[j] = NULL; }
     pthread_mutex_destroy(&d->mu);
     d->running = 0;
+}
+
+int fl_wg_dev_send_detect_ping(fl_wg_dev *d) {
+    if (!d->running) return -1;
+    d->detect_requested = 1;
+    if (write(d->wake[1], "d", 1) < 0) { /* the 100 ms poll timeout picks it up anyway */ }
+    return 0;
 }
 
 void fl_wg_dev_stats(fl_wg_dev *d, fl_wg_stats *out) {

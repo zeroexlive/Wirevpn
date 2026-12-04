@@ -545,6 +545,77 @@ static size_t build_tcp(uint32_t src, uint32_t dst, uint16_t sp, uint16_t dp, ui
     return build_ip(src, dst, 6, seg, hl + dl, out);
 }
 
+
+static size_t build_ip6(const uint8_t src[16], const uint8_t dst[16], uint8_t proto,
+                        const uint8_t *l4, size_t l4len, uint8_t *out) {
+    memset(out, 0, 40);
+    out[0] = 0x60;
+    out[4] = (uint8_t)(l4len >> 8); out[5] = (uint8_t)l4len;
+    out[6] = proto; out[7] = 64;
+    memcpy(out + 8, src, 16);
+    memcpy(out + 24, dst, 16);
+    memcpy(out + 40, l4, l4len);
+    return 40 + l4len;
+}
+
+static size_t build_tcp_opts(uint32_t src, uint32_t dst, uint16_t sp, uint16_t dp, uint32_t seq, uint32_t ack,
+                             uint8_t fl, const uint8_t *d, size_t dl, const uint8_t *opts, size_t olen,
+                             uint16_t win, uint8_t *out) {
+    uint8_t seg[2048];
+    size_t hl = 20 + olen;
+    memset(seg, 0, hl);
+    seg[0] = (uint8_t)(sp >> 8); seg[1] = (uint8_t)sp; seg[2] = (uint8_t)(dp >> 8); seg[3] = (uint8_t)dp;
+    for (int i = 0; i < 4; i++) { seg[4 + i] = (uint8_t)(seq >> (24 - 8 * i)); seg[8 + i] = (uint8_t)(ack >> (24 - 8 * i)); }
+    seg[12] = (uint8_t)((hl / 4) << 4);
+    seg[13] = fl;
+    seg[14] = (uint8_t)(win >> 8); seg[15] = (uint8_t)win;
+    memcpy(seg + 20, opts, olen);
+    memcpy(seg + hl, d, dl);
+    uint16_t c = fl_l4_checksum(src, dst, 6, seg, hl + dl);
+    seg[16] = (uint8_t)(c >> 8); seg[17] = (uint8_t)c;
+    return build_ip(src, dst, 6, seg, hl + dl, out);
+}
+
+static size_t build_tcp6(const uint8_t src[16], const uint8_t dst[16], uint16_t sp, uint16_t dp,
+                         uint32_t seq, uint32_t ack, uint8_t fl, const uint8_t *d, size_t dl,
+                         const uint8_t *opts, size_t olen, uint8_t *out) {
+    uint8_t seg[2048];
+    size_t hl = 20 + olen;
+    memset(seg, 0, hl);
+    seg[0] = (uint8_t)(sp >> 8); seg[1] = (uint8_t)sp; seg[2] = (uint8_t)(dp >> 8); seg[3] = (uint8_t)dp;
+    for (int i = 0; i < 4; i++) { seg[4 + i] = (uint8_t)(seq >> (24 - 8 * i)); seg[8 + i] = (uint8_t)(ack >> (24 - 8 * i)); }
+    seg[12] = (uint8_t)((hl / 4) << 4);
+    seg[13] = fl;
+    seg[14] = 0xff; seg[15] = 0xff;
+    memcpy(seg + 20, opts, olen);
+    memcpy(seg + hl, d, dl);
+    uint16_t c = fl_l4_checksum6(src, dst, 6, seg, hl + dl);
+    seg[16] = (uint8_t)(c >> 8); seg[17] = (uint8_t)c;
+    return build_ip6(src, dst, 6, seg, hl + dl, out);
+}
+
+static size_t build_udp4(uint32_t src, uint32_t dst, uint16_t sp, uint16_t dp,
+                         const uint8_t *d, size_t dl, uint8_t *out) {
+    uint8_t seg[2048];
+    seg[0] = (uint8_t)(sp >> 8); seg[1] = (uint8_t)sp; seg[2] = (uint8_t)(dp >> 8); seg[3] = (uint8_t)dp;
+    seg[4] = (uint8_t)((dl + 8) >> 8); seg[5] = (uint8_t)(dl + 8); seg[6] = seg[7] = 0;
+    memcpy(seg + 8, d, dl);
+    uint16_t c = fl_l4_checksum(src, dst, 17, seg, dl + 8);
+    seg[6] = (uint8_t)(c >> 8); seg[7] = (uint8_t)c;
+    return build_ip(src, dst, 17, seg, dl + 8, out);
+}
+
+static size_t build_udp6(const uint8_t src[16], const uint8_t dst[16], uint16_t sp, uint16_t dp,
+                         const uint8_t *d, size_t dl, uint8_t *out) {
+    uint8_t seg[2048];
+    seg[0] = (uint8_t)(sp >> 8); seg[1] = (uint8_t)sp; seg[2] = (uint8_t)(dp >> 8); seg[3] = (uint8_t)dp;
+    seg[4] = (uint8_t)((dl + 8) >> 8); seg[5] = (uint8_t)(dl + 8); seg[6] = seg[7] = 0;
+    memcpy(seg + 8, d, dl);
+    uint16_t c = fl_l4_checksum6(src, dst, 17, seg, dl + 8);
+    seg[6] = (uint8_t)(c >> 8); seg[7] = (uint8_t)c;
+    return build_ip6(src, dst, 17, seg, dl + 8, out);
+}
+
 /* echo server: uppercases data; one connection per (client port); answers
  * DNS A queries on DNS_IP:53 with DNS_ANSWER */
 typedef struct fake_srv {
@@ -555,15 +626,30 @@ typedef struct fake_srv {
 
 static uint32_t g32(const uint8_t *p) { return (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3]; }
 
+static void fake_input6(fake_srv *s, const uint8_t *p, size_t n, pkt_out_fn out, void *u);
+
 static void fake_input(fake_srv *s, const uint8_t *p, size_t n, pkt_out_fn out, void *u) {
+    if (n >= 40 && (p[0] >> 4) == 6) { fake_input6(s, p, n, out, u); return; }
     if (n < 20 || (p[0] >> 4) != 4) return;
     size_t ihl = (size_t)(p[0] & 15) * 4;
     uint32_t src = g32(p + 12), dst = g32(p + 16);
     const uint8_t *l4 = p + ihl;
     size_t l4len = (size_t)(p[2] << 8 | p[3]) - ihl;
     uint8_t pkt[2048];
-    if (p[9] == 17) {   /* DNS */
+    if (p[9] == 17) {
         uint16_t sport = (uint16_t)(l4[0] << 8 | l4[1]);
+        uint16_t dport = (uint16_t)(l4[2] << 8 | l4[3]);
+        if (dport != 53) {   /* UDP echo, uppercased */
+            uint8_t up[2048];
+            size_t dl = l4len - 8;
+            for (size_t i = 0; i < dl; i++) {
+                uint8_t ch = l4[8 + i];
+                up[i] = (ch >= 'a' && ch <= 'z') ? (uint8_t)(ch - 32) : ch;
+            }
+            out(u, pkt, build_udp4(dst, src, dport, sport, up, dl, pkt));
+            return;
+        }
+        /* DNS */
         const uint8_t *q = l4 + 8;
         size_t ql = l4len - 8;
         s->dns_q++;
@@ -630,6 +716,71 @@ static void fake_input(fake_srv *s, const uint8_t *p, size_t n, pkt_out_fn out, 
     }
 }
 
+
+/* IPv6 echo server: same behaviour as fake_input, for fd00:: targets */
+static void fake_input6(fake_srv *s, const uint8_t *p, size_t n, pkt_out_fn out, void *u) {
+    size_t plen = (size_t)(p[4] << 8 | p[5]);
+    if (40 + plen > n) return;
+    const uint8_t *src = p + 8, *dst = p + 24;
+    const uint8_t *l4 = p + 40;
+    size_t l4len = plen;
+    uint8_t pkt[2048];
+    if (p[6] == 17) {
+        uint16_t sport = (uint16_t)(l4[0] << 8 | l4[1]);
+        uint16_t dport = (uint16_t)(l4[2] << 8 | l4[3]);
+        uint8_t up[2048];
+        size_t dl = l4len - 8;
+        for (size_t i = 0; i < dl; i++) {
+            uint8_t ch = l4[8 + i];
+            up[i] = (ch >= 'a' && ch <= 'z') ? (uint8_t)(ch - 32) : ch;
+        }
+        out(u, pkt, build_udp6(dst, src, dport, sport, up, dl, pkt));
+        return;
+    }
+    if (p[6] != 6) return;
+    uint16_t cport = (uint16_t)(l4[0] << 8 | l4[1]), sport = (uint16_t)(l4[2] << 8 | l4[3]);
+    uint32_t seq = g32(l4 + 4);
+    uint8_t fl = l4[13];
+    size_t hl = (size_t)(l4[12] >> 4) * 4;
+    size_t dl = l4len - hl;
+    int ci = -1;
+    for (int i = 0; i < 16; i++) if (s->c[i].used && s->c[i].cport == cport) ci = i;
+    if (fl & 0x02) {
+        if (ci < 0) for (int i = 0; i < 16; i++) if (!s->c[i].used) { ci = i; break; }
+        if (ci < 0) return;
+        s->c[ci].used = 1;
+        s->c[ci].cport = cport;
+        s->c[ci].cli_next = seq + 1;
+        s->syns++;
+        static const uint8_t opts[12] = {2,4,0x05,0x14, 3,3,2, 4,2, 1,1,1};
+        out(u, pkt, build_tcp6(dst, src, sport, cport, 5000, seq + 1, 0x12, NULL, 0, opts, 12, pkt));
+        s->c[ci].srv_next = 5001;
+        return;
+    }
+    if (ci < 0 || (fl & 0x04)) return;
+    if (dl) {
+        if (seq != s->c[ci].cli_next) {
+            out(u, pkt, build_tcp6(dst, src, sport, cport, s->c[ci].srv_next, s->c[ci].cli_next, 0x10, NULL, 0, NULL, 0, pkt));
+            return;
+        }
+        uint8_t up[2048];
+        for (size_t i = 0; i < dl; i++) {
+            uint8_t ch = l4[hl + i];
+            up[i] = (ch >= 'a' && ch <= 'z') ? (uint8_t)(ch - 32) : ch;
+        }
+        s->c[ci].cli_next += (uint32_t)dl;
+        s->data_bytes += (int)dl;
+        out(u, pkt, build_tcp6(dst, src, sport, cport, s->c[ci].srv_next, s->c[ci].cli_next, 0x18, up, dl, NULL, 0, pkt));
+        s->c[ci].srv_next += (uint32_t)dl;
+    }
+    if (fl & 0x01) {
+        s->c[ci].cli_next += 1;
+        s->fins++;
+        out(u, pkt, build_tcp6(dst, src, sport, cport, s->c[ci].srv_next, s->c[ci].cli_next, 0x11, NULL, 0, NULL, 0, pkt));
+        s->c[ci].srv_next += 1;
+    }
+}
+
 /* ================================================================ netstack */
 
 typedef struct pktq { uint8_t p[64][2048]; size_t n[64]; int count; } pktq;
@@ -651,6 +802,29 @@ static void shuttle(fl_ns *ns, pktq *out, fake_srv *srv, long long now) {
         free(cur);
         free(ans);
     }
+}
+
+
+typedef struct udp_cap {
+    int count, v6;
+    uint16_t lport, sport;
+    uint32_t src;
+    uint8_t src6[16];
+    uint8_t data[4096];
+    size_t len;
+} udp_cap;
+static void cap_udp(void *u, uint16_t lport, uint32_t src, uint16_t sport, const uint8_t *d, size_t n) {
+    udp_cap *c = u;
+    c->count++; c->v6 = 0; c->lport = lport; c->src = src; c->sport = sport;
+    c->len = n < sizeof c->data ? n : sizeof c->data;
+    memcpy(c->data, d, c->len);
+}
+static void cap_udp6(void *u, uint16_t lport, const uint8_t src[16], uint16_t sport, const uint8_t *d, size_t n) {
+    udp_cap *c = u;
+    c->count++; c->v6 = 1; c->lport = lport; c->sport = sport;
+    memcpy(c->src6, src, 16);
+    c->len = n < sizeof c->data ? n : sizeof c->data;
+    memcpy(c->data, d, c->len);
 }
 
 void suite_netstack(void) {
@@ -810,6 +984,191 @@ void suite_netstack(void) {
     CHECK_INT(fl_ns_tcp_error(t), ETIMEDOUT);
     fl_ns_tcp_release(t, 0, now);
 
+
+    /* ---- window scaling + SACK + out-of-order buffering ---- */
+    {
+        pktq *o2 = calloc(1, sizeof *o2);
+        fl_ns *n2 = fl_ns_new(CLI_IP, 1400, q_out, o2);
+        CHECK(n2 != NULL);
+        fl_ns_tcp *t2 = fl_ns_tcp_connect(n2, SRV_IP, 80, now);
+        CHECK(t2 != NULL);
+        CHECK_INT(o2->count, 1);
+        size_t syn_hl = (size_t)(o2->p[0][20 + 12] >> 4) * 4;
+        int has_ws = 0, has_sack = 0;
+        for (size_t i = 40; i < 20 + syn_hl; ) {
+            uint8_t k = o2->p[0][i];
+            if (k == 0) break;
+            if (k == 1) { i++; continue; }
+            if (k == 3) has_ws = o2->p[0][i + 2] == 2;
+            if (k == 4) has_sack = 1;
+            i += o2->p[0][i + 1];
+        }
+        CHECK(has_ws);
+        CHECK(has_sack);
+        uint16_t lp2 = (uint16_t)(o2->p[0][20] << 8 | o2->p[0][21]);
+        uint32_t iss2 = g32(o2->p[0] + 24);
+        o2->count = 0;
+        /* SYN-ACK: MSS 100, window 100 << 3 = 800, SACK-permitted */
+        static const uint8_t sopts[12] = {2,4,0,100, 3,3,3, 4,2, 1,1,1};
+        uint8_t pk2[2048];
+        size_t pl2 = build_tcp_opts(SRV_IP, CLI_IP, 80, lp2, 5000, iss2 + 1, 0x12, NULL, 0, sopts, 12, 100, pk2);
+        fl_ns_input(n2, pk2, pl2, now);
+        CHECK(fl_ns_tcp_connected(t2));
+        o2->count = 0;
+        /* out-of-order data is buffered and SACKed, not dropped */
+        pl2 = build_tcp_opts(SRV_IP, CLI_IP, 80, lp2, 5006, iss2 + 1, 0x18,
+                             (const uint8_t *)"world", 5, NULL, 0, 100, pk2);
+        fl_ns_input(n2, pk2, pl2, now);
+        CHECK_INT(fl_ns_tcp_readable(t2), 0);
+        CHECK(o2->count >= 1);
+        const uint8_t *ackp = o2->p[o2->count - 1];
+        size_t ack_hl = (size_t)(ackp[20 + 12] >> 4) * 4;
+        int sack_found = 0;
+        for (size_t i = 40; i + 1 < 20 + ack_hl; ) {
+            uint8_t k = ackp[i];
+            if (k == 0) break;
+            if (k == 1) { i++; continue; }
+            if (k == 5 && ackp[i + 1] >= 10 && g32(ackp + i + 2) == 5006 && g32(ackp + i + 6) == 5011)
+                sack_found = 1;
+            i += ackp[i + 1];
+        }
+        CHECK(sack_found);
+        CHECK_INT(g32(ackp + 28), 5001);
+        pl2 = build_tcp_opts(SRV_IP, CLI_IP, 80, lp2, 5001, iss2 + 1, 0x18,
+                             (const uint8_t *)"hello", 5, NULL, 0, 100, pk2);
+        fl_ns_input(n2, pk2, pl2, now);
+        CHECK_INT(fl_ns_tcp_readable(t2), 10);
+        char rb[16] = "";
+        CHECK_INT(fl_ns_tcp_read(t2, (uint8_t *)rb, 10, now), 10);
+        CHECK(!memcmp(rb, "helloworld", 10));
+        /* scaled send window: 400 bytes go out although the raw window
+         * field is 100 (100 << 3 = 800 with the negotiated shift) */
+        o2->count = 0;
+        uint8_t wbuf[400];
+        memset(wbuf, 'x', sizeof wbuf);
+        CHECK_INT(fl_ns_tcp_write(t2, wbuf, sizeof wbuf, now), 400);
+        int sent_bytes = 0;
+        for (int i = 0; i < o2->count; i++) sent_bytes += (int)o2->n[i] - 40;
+        CHECK_INT(sent_bytes, 400);
+        o2->count = 0;
+        /* ACK segment 1, SACK segments 3-4, then duplicate ACKs: the
+         * retransmission must target the hole (segment 2) only */
+        uint8_t so[12] = {1,1,5,10, 0,0,0,0, 0,0,0,0};
+        uint32_t sl = iss2 + 1 + 200, sr = iss2 + 1 + 400;
+        for (int i = 0; i < 4; i++) { so[4 + i] = (uint8_t)(sl >> (24 - 8 * i)); so[8 + i] = (uint8_t)(sr >> (24 - 8 * i)); }
+        pl2 = build_tcp_opts(SRV_IP, CLI_IP, 80, lp2, 5011, iss2 + 1 + 100, 0x10, NULL, 0, so, 12, 100, pk2);
+        fl_ns_input(n2, pk2, pl2, now);
+        fl_ns_input(n2, pk2, pl2, now);
+        fl_ns_input(n2, pk2, pl2, now);
+        o2->count = 0;
+        fl_ns_input(n2, pk2, pl2, now);   /* third duplicate ACK */
+        CHECK(o2->count >= 1);
+        CHECK_INT(g32(o2->p[o2->count - 1] + 24), iss2 + 1 + 100);
+        CHECK_INT((int)o2->n[o2->count - 1] - 40, 100);
+        fl_ns_tcp_release(t2, 0, now);
+
+        /* ---- IPv4 fragment reassembly (out-of-order fragments) ---- */
+        udp_cap cap;
+        memset(&cap, 0, sizeof cap);
+        fl_ns_set_udp_handler(n2, cap_udp, &cap);
+        const char *fmsg = "frag-data-1234567890";
+        uint8_t full[2048];
+        size_t fl2 = build_udp4(SRV_IP, CLI_IP, 9999, 40000, (const uint8_t *)fmsg, strlen(fmsg), full);
+        size_t pay = fl2 - 20;
+        uint8_t frag[2048];
+        memcpy(frag, full, 20);
+        size_t f2len = pay - 16;
+        frag[2] = (uint8_t)((20 + f2len) >> 8); frag[3] = (uint8_t)(20 + f2len);
+        frag[4] = 0x12; frag[5] = 0x34; frag[6] = 0; frag[7] = 2;
+        frag[10] = frag[11] = 0;
+        uint16_t hc = fl_inet_checksum(frag, 20, 0);
+        frag[10] = (uint8_t)(hc >> 8); frag[11] = (uint8_t)hc;
+        memcpy(frag + 20, full + 20 + 16, f2len);
+        fl_ns_input(n2, frag, 20 + f2len, now);
+        CHECK_INT(cap.count, 0);
+        memcpy(frag, full, 20);
+        frag[2] = (uint8_t)((20 + 16) >> 8); frag[3] = 20 + 16;
+        frag[4] = 0x12; frag[5] = 0x34; frag[6] = 0x20; frag[7] = 0;
+        frag[10] = frag[11] = 0;
+        hc = fl_inet_checksum(frag, 20, 0);
+        frag[10] = (uint8_t)(hc >> 8); frag[11] = (uint8_t)hc;
+        memcpy(frag + 20, full + 20, 16);
+        fl_ns_input(n2, frag, 20 + 16, now);
+        CHECK_INT(cap.count, 1);
+        CHECK_INT(cap.len, strlen(fmsg));
+        CHECK(!memcmp(cap.data, fmsg, strlen(fmsg)));
+        fl_ns_stats st2;
+        fl_ns_stats_get(n2, &st2);
+        CHECK(st2.reassembled >= 1);
+
+        /* ---- outbound fragmentation of a large UDP datagram ---- */
+        o2->count = 0;
+        static uint8_t bigdg[3000];
+        for (size_t i = 0; i < sizeof bigdg; i++) bigdg[i] = (uint8_t)(i & 0xff);
+        CHECK_INT(fl_ns_udp_send(n2, 40000, SRV_IP, 9999, bigdg, sizeof bigdg), 0);
+        CHECK(o2->count >= 3);
+        static uint8_t recon[4096];
+        size_t rlen = 0;
+        int mf_seen = 0;
+        for (int i = 0; i < o2->count; i++) {
+            CHECK(o2->n[i] <= 1400);
+            uint16_t ff = (uint16_t)(o2->p[i][6] << 8 | o2->p[i][7]);
+            size_t off = (size_t)(ff & 0x1fff) * 8;
+            if (ff & 0x2000) mf_seen = 1;
+            memcpy(recon + off, o2->p[i] + 20, o2->n[i] - 20);
+            if (off + o2->n[i] - 20 > rlen) rlen = off + o2->n[i] - 20;
+        }
+        CHECK(mf_seen);
+        CHECK_INT(rlen, sizeof bigdg + 8);
+        CHECK(!memcmp(recon + 8, bigdg, sizeof bigdg));
+
+        /* ---- IPv6 TCP + UDP through the tunnel ---- */
+        uint8_t cli6[16], srv6[16];
+        inet_pton(AF_INET6, "fd00::5", cli6);
+        inet_pton(AF_INET6, "fd00::1234", srv6);
+        fl_ns_set_ipv6(n2, cli6);
+        CHECK(fl_ns_has_ipv6(n2));
+        memset(&cap, 0, sizeof cap);
+        fl_ns_set_udp6_handler(n2, cap_udp6, &cap);
+        o2->count = 0;
+        CHECK_INT(fl_ns_udp_send6(n2, 40001, srv6, 9999, (const uint8_t *)"ping6", 5), 0);
+        CHECK_INT(o2->count, 1);
+        CHECK_INT(o2->p[0][0] >> 4, 6);
+        CHECK(!memcmp(o2->p[0] + 24, srv6, 16));
+        uint8_t pk6[2048];
+        size_t pl6 = build_udp6(srv6, cli6, 9999, 40001, (const uint8_t *)"PING6", 5, pk6);
+        fl_ns_input(n2, pk6, pl6, now);
+        CHECK_INT(cap.count, 1);
+        CHECK(cap.v6);
+        CHECK(!memcmp(cap.data, "PING6", 5));
+
+        o2->count = 0;
+        fl_ns_tcp *t6 = fl_ns_tcp_connect6(n2, srv6, 80, now);
+        CHECK(t6 != NULL);
+        CHECK_INT(o2->count, 1);
+        CHECK_INT(o2->p[0][0] >> 4, 6);
+        uint16_t lp6 = (uint16_t)(o2->p[0][40] << 8 | o2->p[0][41]);
+        uint32_t iss6 = g32(o2->p[0] + 44);
+        static const uint8_t opts6[12] = {2,4,0x05,0x14, 3,3,2, 4,2, 1,1,1};
+        pl6 = build_tcp6(srv6, cli6, 80, lp6, 5000, iss6 + 1, 0x12, NULL, 0, opts6, 12, pk6);
+        fl_ns_input(n2, pk6, pl6, now);
+        CHECK(fl_ns_tcp_connected(t6));
+        o2->count = 0;
+        CHECK_INT(fl_ns_tcp_write(t6, (const uint8_t *)"hi6", 3, now), 3);
+        CHECK(o2->count >= 1);
+        CHECK_INT(o2->p[o2->count - 1][0] >> 4, 6);
+        pl6 = build_tcp6(srv6, cli6, 80, lp6, 5001, iss6 + 1 + 3, 0x18,
+                         (const uint8_t *)"HI6", 3, NULL, 0, pk6);
+        fl_ns_input(n2, pk6, pl6, now);
+        CHECK_INT(fl_ns_tcp_readable(t6), 3);
+        char rb6[8] = "";
+        CHECK_INT(fl_ns_tcp_read(t6, (uint8_t *)rb6, 3, now), 3);
+        CHECK(!memcmp(rb6, "HI6", 3));
+        fl_ns_tcp_release(t6, 0, now);
+        fl_ns_free(n2);
+        free(o2);
+    }
+
     fl_ns_free(ns);
     free(out);
 }
@@ -929,6 +1288,77 @@ static void *echo_run(void *arg) {
     while ((n = recv(fd, b, sizeof b, 0)) > 0) { send(fd, "direct:", 7, 0); send(fd, b, (size_t)n, 0); }
     close(fd);
     return NULL;
+}
+
+
+/* one-shot-ish UDP echo server on 127.0.0.1 (direct-egress target) */
+typedef struct udp_echo { int fd; volatile int stop; } udp_echo;
+static void *udp_echo_fn(void *u) {
+    udp_echo *e = u;
+    while (!e->stop) {
+        struct pollfd pf = { e->fd, POLLIN, 0 };
+        if (poll(&pf, 1, 50) <= 0) continue;
+        uint8_t buf[2048];
+        struct sockaddr_storage from;
+        socklen_t fl = sizeof from;
+        ssize_t n = recvfrom(e->fd, buf, sizeof buf, 0, (struct sockaddr *)&from, &fl);
+        if (n < 0) continue;
+        for (ssize_t i = 0; i < n; i++)
+            if (buf[i] >= 'a' && buf[i] <= 'z') buf[i] = (uint8_t)(buf[i] - 32);
+        connect(e->fd, (struct sockaddr *)&from, fl);
+        send(e->fd, buf, (size_t)n, 0);
+    }
+    return NULL;
+}
+
+/* packet responder for a bare fl_proxy: fake server on the other end */
+typedef struct gw_resp { int fd; fake_srv srv; volatile int stop; } gw_resp;
+static void gw_resp_out(void *u, const uint8_t *p, size_t n) {
+    gw_resp *g = u;
+    ssize_t w = write(g->fd, p, n);
+    (void)w;
+}
+static void *gw_resp_fn(void *u) {
+    gw_resp *g = u;
+    while (!g->stop) {
+        struct pollfd pf = { g->fd, POLLIN, 0 };
+        if (poll(&pf, 1, 50) <= 0) continue;
+        uint8_t buf[65536];
+        ssize_t n = read(g->fd, buf, sizeof buf);
+        if (n <= 0) continue;
+        fake_input(&g->srv, buf, (size_t)n, gw_resp_out, g);
+    }
+    return NULL;
+}
+
+static int socks_assoc(int port, uint16_t *relay_port) {
+    int fd = tcp_to(port);
+    if (fd < 0) return -1;
+    uint8_t gg[3] = { 5, 1, 0 }, sel[2];
+    send(fd, gg, 3, 0);
+    if (rd_exact(fd, sel, 2)) { close(fd); return -1; }
+    uint8_t rq[10] = { 5, 3, 0, 1, 0, 0, 0, 0, 0, 0 };
+    send(fd, rq, 10, 0);
+    uint8_t rp[10];
+    if (rd_exact(fd, rp, 10) || rp[1] != 0) { close(fd); return -1; }
+    *relay_port = (uint16_t)(rp[8] << 8 | rp[9]);
+    return fd;
+}
+
+static int socks_open6(int port, const char *addr, uint16_t dport, uint8_t *rep_out) {
+    int fd = tcp_to(port);
+    if (fd < 0) return -1;
+    uint8_t gg[3] = { 5, 1, 0 }, sel[2];
+    send(fd, gg, 3, 0);
+    if (rd_exact(fd, sel, 2)) { close(fd); return -1; }
+    uint8_t rq[22] = { 5, 1, 0, 4 };
+    inet_pton(AF_INET6, addr, rq + 4);
+    rq[20] = (uint8_t)(dport >> 8); rq[21] = (uint8_t)dport;
+    send(fd, rq, 22, 0);
+    uint8_t rp[22];
+    if (rd_exact(fd, rp, 22)) { close(fd); return -1; }
+    *rep_out = rp[1];
+    return fd;
 }
 
 void suite_proxymode(void) {
@@ -1090,18 +1520,131 @@ void suite_proxymode(void) {
     pthread_join(es.th, NULL);
     close(es.lfd);
 
-    /* 6. UDP ASSOCIATE -> "command not supported" (7) */
-    fd = tcp_to(st.proxy_port);
-    if (fd >= 0) {
-        uint8_t gg[3] = { 5, 1, 0 }, sel[2];
-        send(fd, gg, 3, 0);
-        rd_exact(fd, sel, 2);
-        uint8_t rq[10] = { 5, 3, 0, 1, 0, 0, 0, 0, 0, 0 };
-        send(fd, rq, 10, 0);
-        uint8_t rp[10];
-        CHECK_INT(rd_exact(fd, rp, 10), 0);
-        CHECK_INT(rp[1], 7);
+    /* 6. UDP ASSOCIATE: tunnel-routed datagrams echo through the gateway,
+     * direct-routed ones egress locally, strangers are ignored */
+    {
+        uint16_t relay_port = 0;
+        fd = socks_assoc(st.proxy_port, &relay_port);
+        CHECK(fd >= 0);
+        CHECK(relay_port != 0);
+        int ufd = socket(AF_INET, SOCK_DGRAM, 0);
+        struct sockaddr_in la = { .sin_family = AF_INET, .sin_addr.s_addr = htonl(0x7f000001) };
+        bind(ufd, (struct sockaddr *)&la, sizeof la);
+        struct timeval utv = { 5, 0 };
+        setsockopt(ufd, SOL_SOCKET, SO_RCVTIMEO, &utv, sizeof utv);
+        struct sockaddr_in relay = { .sin_family = AF_INET, .sin_addr.s_addr = htonl(0x7f000001),
+                                     .sin_port = htons(relay_port) };
+        uint8_t dg[64] = { 0, 0, 0, 1, 10, 1, 2, 3, 0x27, 0x0f };   /* 10.1.2.3:9999 */
+        memcpy(dg + 10, "udp hello", 9);
+        connect(ufd, (struct sockaddr *)&relay, sizeof relay);
+        send(ufd, dg, 19, 0);
+        uint8_t rb[64];
+        ssize_t rn = recv(ufd, rb, sizeof rb, 0);
+        CHECK_INT(rn, 19);
+        CHECK_INT(rb[3], 1);
+        CHECK(!memcmp(rb + 4, dg + 4, 6));
+        CHECK(!memcmp(rb + 10, "UDP HELLO", 9));
+
+        /* a different local UDP endpoint is not the associated client */
+        int ufd2 = socket(AF_INET, SOCK_DGRAM, 0);
+        bind(ufd2, (struct sockaddr *)&la, sizeof la);
+        struct timeval stv = { 0, 300000 };
+        setsockopt(ufd2, SOL_SOCKET, SO_RCVTIMEO, &stv, sizeof stv);
+        memcpy(dg + 10, "stranger!", 9);
+        connect(ufd2, (struct sockaddr *)&relay, sizeof relay);
+        send(ufd2, dg, 19, 0);
+        CHECK(recv(ufd2, rb, sizeof rb, 0) < 0);
+        close(ufd2);
+
+        /* direct-routed destination (127.0.0.1) egresses locally */
+        udp_echo ue = { .fd = socket(AF_INET, SOCK_DGRAM, 0), .stop = 0 };
+        bind(ue.fd, (struct sockaddr *)&la, sizeof la);
+        socklen_t ll = sizeof la;
+        getsockname(ue.fd, (struct sockaddr *)&la, &ll);
+        pthread_t uth;
+        pthread_create(&uth, NULL, udp_echo_fn, &ue);
+        uint8_t dg2[64] = { 0, 0, 0, 1, 127, 0, 0, 1,
+                            (uint8_t)(ntohs(la.sin_port) >> 8), (uint8_t)ntohs(la.sin_port) };
+        memcpy(dg2 + 10, "direct udp", 10);
+        send(ufd, dg2, 20, 0);
+        rn = recv(ufd, rb, sizeof rb, 0);
+        CHECK_INT(rn, 20);
+        CHECK(!memcmp(rb + 10, "DIRECT UDP", 10));
+        ue.stop = 1;
+        pthread_join(uth, NULL);
+        close(ue.fd);
+        close(ufd);
         close(fd);
+    }
+
+    /* 6b. IPv6 through the tunnel: bare fl_proxy with a tunnel IPv6
+     * address and an fd00::/8 route, fake server on the packet fd */
+    {
+        int sv[2];
+        CHECK_INT(socketpair(AF_UNIX, SOCK_DGRAM, 0, sv), 0);
+        gw_resp gw;
+        memset(&gw, 0, sizeof gw);
+        gw.fd = sv[1];
+        pthread_t gth;
+        pthread_create(&gth, NULL, gw_resp_fn, &gw);
+        fl_proxy_cfg pc;
+        memset(&pc, 0, sizeof pc);
+        pc.port = 0;
+        pc.tun_ip = CLI_IP;
+        inet_pton(AF_INET6, "fd00::5", pc.tun_ip6);
+        pc.has_tun_ip6 = 1;
+        pc.mtu = 1400;
+        pc.direct = 1;
+        fl_strlist_add(&pc.routes6, "fd00::/8");
+        char perr[128] = "";
+        fl_proxy *px = fl_proxy_start(&pc, sv[0], perr, sizeof perr);
+        CHECK(px != NULL);
+        if (px) {
+            int pport = fl_proxy_port(px);
+            /* TCP CONNECT to an IPv6 tunnel target */
+            uint8_t rep6 = 0xff;
+            int fd6 = socks_open6(pport, "fd00::1234", 80, &rep6);
+            CHECK(fd6 >= 0);
+            CHECK_INT(rep6, 0);
+            if (fd6 >= 0) {
+                send(fd6, "hello6", 6, 0);
+                char b6[16] = "";
+                CHECK_INT(rd_exact(fd6, (uint8_t *)b6, 6), 0);
+                CHECK(!memcmp(b6, "HELLO6", 6));
+                close(fd6);
+            }
+            /* UDP ASSOCIATE to an IPv6 tunnel target */
+            uint16_t relay6 = 0;
+            int afd = socks_assoc(pport, &relay6);
+            CHECK(afd >= 0);
+            int ufd = socket(AF_INET, SOCK_DGRAM, 0);
+            struct sockaddr_in la = { .sin_family = AF_INET, .sin_addr.s_addr = htonl(0x7f000001) };
+            bind(ufd, (struct sockaddr *)&la, sizeof la);
+            struct timeval utv = { 5, 0 };
+            setsockopt(ufd, SOL_SOCKET, SO_RCVTIMEO, &utv, sizeof utv);
+            struct sockaddr_in relay = { .sin_family = AF_INET, .sin_addr.s_addr = htonl(0x7f000001),
+                                         .sin_port = htons(relay6) };
+            uint8_t dg[64] = { 0, 0, 0, 4 };
+            inet_pton(AF_INET6, "fd00::1234", dg + 4);
+            dg[20] = 0x27; dg[21] = 0x0f;
+            memcpy(dg + 22, "udp6 hi", 7);
+            connect(ufd, (struct sockaddr *)&relay, sizeof relay);
+            send(ufd, dg, 29, 0);
+            uint8_t rb[64];
+            ssize_t rn = recv(ufd, rb, sizeof rb, 0);
+            CHECK_INT(rn, 29);
+            CHECK_INT(rb[3], 4);
+            CHECK(!memcmp(rb + 4, dg + 4, 18));
+            CHECK(!memcmp(rb + 22, "UDP6 HI", 7));
+            close(ufd);
+            if (afd >= 0) close(afd);
+            fl_proxy_stop(px);
+        }
+        fl_proxy_cfg_free(&pc);
+        gw.stop = 1;
+        pthread_join(gth, NULL);
+        close(sv[0]);
+        close(sv[1]);
     }
 
     msleep(100);

@@ -64,7 +64,7 @@ typedef struct fl_client {
     void *clock_user;
     int autosave;                 /* save cfg after cookie / session changes */
     char warn[256];               /* last non-fatal warning (e.g. unsigned request) */
-    char *pkce_verifier;          /* per-session PKCE verifier (SSO hook) */
+    char *pkce_verifier;          /* per-session PKCE verifier (SSO login) */
 } fl_client;
 
 void fl_client_init(fl_client *c, fl_config *cfg, fl_transport tr);
@@ -168,6 +168,29 @@ int fl_api_login_skip(fl_client *c, fl_resp *out);
 int fl_api_password_reset(fl_client *c, const cJSON *fields, const char *new_password, fl_resp *out);
 /* POST /api/v1/login/radius/challenge {<fields>, username, login_scene} */
 int fl_api_radius_challenge(fl_client *c, const cJSON *fields, const char *username, fl_resp *out);
+/* QR-code login: GET /api/login/token, then poll
+ * GET /api/login/token/check?token=<t>&login_scene=feilian.
+ * The token reply carries the token and scan_code_login_url (schema [U]:
+ * parsed tolerantly in fl_login.c). No base query parameters, like the
+ * rest of the login family. */
+int fl_api_qr_token(fl_client *c, fl_resp *out);
+int fl_api_qr_check(fl_client *c, const char *token, fl_resp *out);
+/* Third-party SSO (PKCE S256): GET /api/tpslogin/link?code_challenge=<c>
+ * (plus alias_key when given) -> {login_url, token, ...}; poll
+ * POST /api/tpslogin/token/check {token}; or complete a
+ * corplink://login/callback via POST /api/tpslogin/device/callback
+ * {code, state, alias_key, code_verifier}. */
+int fl_api_sso_link(fl_client *c, const char *alias_key, const char *code_challenge, fl_resp *out);
+int fl_api_sso_token_check(fl_client *c, const char *token, fl_resp *out);
+int fl_api_sso_callback(fl_client *c, const char *code, const char *state,
+                        const char *alias_key, const char *code_verifier, fl_resp *out);
+/* EULA / agreements (schema [U], parsed tolerantly in fl_login.c):
+ * GET /api/v1/config/agreement, GET /api/v2/agreement/signlist,
+ * POST /api/v2/agreement/sign with a caller-built body. Base query
+ * parameters, like /api/v1/config/client. */
+int fl_api_agreement_config(fl_client *c, fl_resp *out);
+int fl_api_agreement_signlist(fl_client *c, fl_resp *out);
+int fl_api_agreement_sign(fl_client *c, const cJSON *body, fl_resp *out);
 /* GET /api/v1/config/client: picks up signing_config rules into cfg */
 int fl_api_client_config(fl_client *c, fl_resp *out);
 /* GET /api/logout?logout_all=false&code=<corp code>; clears the local session */

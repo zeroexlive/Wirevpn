@@ -3,9 +3,14 @@
  * stack (fl_netstack.h). No root, no TUN, no routes, no resolv.conf.
  *
  * One listening port serves both protocols (the first byte decides):
- *   SOCKS5  RFC 1928, method "no authentication", CONNECT only (UDP
- *           ASSOCIATE / BIND answer "command not supported"); ATYP IPv4,
- *           domain, IPv6 (IPv6 can only go direct: the netstack is IPv4).
+ *   SOCKS5  RFC 1928, method "no authentication", CONNECT and UDP
+ *           ASSOCIATE (BIND answers "command not supported"); ATYP IPv4,
+ *           domain, IPv6. UDP relay datagrams follow the same tunnel/direct
+ *           routing as CONNECT and are only accepted from the associated
+ *           client; replies only from destinations the client sent to.
+ *           SOCKS UDP fragmentation (FRAG != 0) is dropped. IPv6 goes
+ *           through the tunnel when tun_ip6 is set, else direct/fail per
+ *           the routing rules below.
  *   HTTP    CONNECT host:port, and plain "GET http://host/..." forwarding
  *           (absolute-form rewritten to origin-form, Proxy-* headers dropped,
  *           Connection: close, so one origin per client connection).
@@ -34,10 +39,14 @@ typedef struct fl_proxy_cfg {
     const char *listen_ip;     /* NULL -> 127.0.0.1 */
     int port;                  /* 0 -> ephemeral (tests) */
     uint32_t tun_ip;           /* tunnel address, host order */
+    uint8_t tun_ip6[16];       /* IPv6 tunnel address, network order */
+    int has_tun_ip6;           /* tun_ip6 is valid: IPv6 may use the tunnel */
     int mtu;
     int full;
     fl_strlist routes4;        /* tunnel routes "a.b.c.d/len" */
+    fl_strlist routes6;        /* tunnel routes "fd00::/8" */
     fl_strlist vpn_dns;        /* IPv4 literals */
+    fl_strlist vpn_dns6;       /* IPv6 literals */
     fl_strlist split_domains;
     int direct;                /* non-tunnel destinations go direct */
     int dns_port;              /* 0 -> 53 */
@@ -62,6 +71,7 @@ void      fl_proxy_cfg_free(fl_proxy_cfg *c);
 
 /* pure routing decision (tests) */
 int fl_proxy_route_tunnel(const fl_proxy_cfg *cfg, uint32_t ip);
+int fl_proxy_route_tunnel6(const fl_proxy_cfg *cfg, const uint8_t addr[16]);
 
 /* DNS helpers (pure): build an A query; parse the first A answer.
  * Return query length / 0 ok, -1 on error / no A record. */

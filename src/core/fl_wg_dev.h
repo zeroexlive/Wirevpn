@@ -31,6 +31,8 @@ typedef struct fl_wg_stats {
     int using_tcp;                   /* active transport */
     int proto_switches;
     int gave_up;                     /* REKEY_ATTEMPT_TIME elapsed without a handshake */
+    uint64_t detect_sent, detect_received;   /* 0x81 detect pings (on request) */
+    long long detect_last_rtt_ms;    /* -1 = no reply yet */
     char error[160];
 } fl_wg_stats;
 
@@ -45,6 +47,8 @@ typedef struct fl_wg_dev {
     int active;                       /* index into tr */
     fl_wg_proto proto;
     int hs_retries_on_active;
+    volatile int detect_requested;    /* set by fl_wg_dev_send_detect_ping */
+    fl_wg_detect_tracker detect;      /* owned by the thread while running */
     fl_wg_peer peer;                  /* owned by the thread while running */
     fl_wg_stats st;                   /* guarded by mu */
     /* packets waiting for a session */
@@ -63,6 +67,11 @@ int  fl_wg_dev_start(fl_wg_dev *d, const fl_wg_peer *peer, int tun_fd, fl_wg_tra
 /* stop the thread, wipe keys, destroy the transports */
 void fl_wg_dev_stop(fl_wg_dev *d);
 void fl_wg_dev_stats(fl_wg_dev *d, fl_wg_stats *out);
+/* Ask the data-plane thread to send one 0x81 detect ping on the active
+ * transport; a matching reply updates detect_* in the stats. Thread-safe.
+ * Returns 0 when queued, -1 when not running. Callers decide the cadence
+ * (whether the gateway answers at all is a live-tenant question). */
+int  fl_wg_dev_send_detect_ping(fl_wg_dev *d);
 /* wait for the first completed handshake; 1 done, 0 timeout */
 int  fl_wg_dev_wait_handshake(fl_wg_dev *d, int timeout_ms);
 /* monotonic ms (shared clock for the VPN code) */

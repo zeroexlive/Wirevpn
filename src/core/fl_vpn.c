@@ -47,6 +47,7 @@ void fl_vpn_init(fl_vpn *v, fl_client *c) {
     v->net.tun_fd = -1;
     v->pkt_fd = -1;
     pthread_mutex_init(&v->mu, NULL);
+    pthread_mutex_init(&v->net_mu, NULL);
     pthread_mutex_init(&v->client_mu, NULL);
     pthread_mutex_init(&v->rep_mu, NULL);
     pthread_cond_init(&v->rep_cv, NULL);
@@ -72,6 +73,7 @@ void fl_vpn_free(fl_vpn *v) {
     pthread_cond_destroy(&v->rep_cv);
     pthread_mutex_destroy(&v->rep_mu);
     pthread_mutex_destroy(&v->client_mu);
+    pthread_mutex_destroy(&v->net_mu);
     pthread_mutex_destroy(&v->mu);
 }
 
@@ -138,6 +140,92 @@ void fl_vpn_build_plan(const fl_vpn_node *node, const fl_vpn_peer_cfg *pc, int f
     for (int i = 0; i < pc->dns.n; i++) add_norm(&plan->dns_hosts4, NULL, pc->dns.v[i]);
 }
 
+/* ------------------------------------------------- dynamic routes / pushes */
+
+/* DNS answer for a split domain: route its A records into the tunnel
+ * (dynamic-domain route learning). Runs on the DNS proxy thread. */
+static void dns_learned(void *user, const char *qname, const char *const *ips, int nips) {
+    fl_vpn *v = user;
+    (void)qname;
+    if (v->opts.full) return;   /* everything already goes through the tunnel */
+    pthread_mutex_lock(&v->net_mu);
+    if (v->net_up) {
+        for (int i = 0; i < nips; i++) {
+            char route[64], err[128];
+            snprintf(route, sizeof route, "%s/32", ips[i]);
+            fl_net_add_route(&v->net, &v->opts.runner, route, err, sizeof err);
+        }
+    }
+    pthread_mutex_unlock(&v->net_mu);
+}
+
+/* Apply a server-pushed `setting` object from a /vpn/report reply: merge it
+ * into the retained peer config and apply routes/DNS/MTU in TUN mode.
+ * Search-domain changes apply on the next connect (resolv.conf backup). */
+static void apply_pushed_setting(fl_vpn *v, const cJSON *setting) {
+    if (!setting || !cJSON_IsObject(setting)) return;
+    fl_net_plan plan;
+    fl_strlist dns = {0}, split = {0};
+    int mtu = 0, mask;
+    pthread_mutex_lock(&v->net_mu);
+    if (!v->peer_cfg_valid) { pthread_mutex_unlock(&v->net_mu); return; }
+    mask = fl_vpn_peer_cfg_merge_setting(&v->peer_cfg, setting);
+    if (!mask) { pthread_mutex_unlock(&v->net_mu); return; }
+    fl_vpn_build_plan(&v->node, &v->peer_cfg, v->opts.full, &plan);
+    for (int i = 0; i < v->peer_cfg.dns.n; i++) fl_strlist_add(&dns, v->peer_cfg.dns.v[i]);
+    for (int i = 0; i < v->peer_cfg.dns_split.n; i++) fl_strlist_add(&split, v->peer_cfg.dns_split.v[i]);
+    mtu = plan.mtu;
+    pthread_mutex_unlock(&v->net_mu);
+
+    if ((mask & FL_VPN_UPDATE_ROUTES) && v->net_up) {
+        pthread_mutex_lock(&v->net_mu);
+        char err[128];
+        for (int i = 0; i < plan.routes4.n; i++)
+            fl_net_add_route(&v->net, &v->opts.runner, plan.routes4.v[i], err, sizeof err);
+        for (int i = 0; i < plan.routes6.n; i++)
+            fl_net_add_route(&v->net, &v->opts.runner, plan.routes6.v[i], err, sizeof err);
+        /* remove tunnel routes the server no longer lists (learned /32s are
+         * re-added by the next DNS answer) */
+        fl_strlist cur4 = {0}, cur6 = {0};
+        for (int i = 0; i < v->net.plan.routes4.n; i++) fl_strlist_add(&cur4, v->net.plan.routes4.v[i]);
+        for (int i = 0; i < v->net.plan.routes6.n; i++) fl_strlist_add(&cur6, v->net.plan.routes6.v[i]);
+        for (int i = 0; i < cur4.n; i++)
+            if (!fl_strlist_has(&plan.routes4, cur4.v[i]) && !fl_strlist_has(&plan.dns_hosts4, cur4.v[i]))
+                fl_net_remove_route(&v->net, &v->opts.runner, cur4.v[i], err, sizeof err);
+        for (int i = 0; i < cur6.n; i++)
+            if (!fl_strlist_has(&plan.routes6, cur6.v[i]))
+                fl_net_remove_route(&v->net, &v->opts.runner, cur6.v[i], err, sizeof err);
+        fl_strlist_free(&cur4);
+        fl_strlist_free(&cur6);
+        pthread_mutex_unlock(&v->net_mu);
+    }
+    if ((mask & FL_VPN_UPDATE_DNS) && v->dns.running && dns.n) {
+        fl_dns_proxy_stop(&v->dns);
+        fl_dns_cfg dc;
+        memset(&dc, 0, sizeof dc);
+        dc.listen_ip = v->dns_listen_str;
+        dc.port = v->dns_port_num ? v->dns_port_num : 53;
+        dc.all_to_vpn = v->opts.full || split.n == 0;
+        dc.on_learned = dns_learned;
+        dc.on_learned_user = v;
+        for (int i = 0; i < dns.n; i++) fl_strlist_add(&dc.vpn_dns, dns.v[i]);
+        for (int i = 0; i < split.n; i++) fl_strlist_add(&dc.split_domains, split.v[i]);
+        for (int i = 0; i < v->dns_local.n; i++) fl_strlist_add(&dc.local_dns, v->dns_local.v[i]);
+        char err[160];
+        fl_dns_proxy_start(&v->dns, &dc, err, sizeof err);   /* best effort */
+        fl_dns_cfg_free(&dc);
+    }
+    if ((mask & FL_VPN_UPDATE_MTU) && mtu > 0) {
+        pthread_mutex_lock(&v->mu);
+        v->st.mtu = mtu;
+        pthread_mutex_unlock(&v->mu);
+        if (v->net_up) fl_cmd_line(&v->opts.runner, "ip link set dev %s mtu %d", FL_TUN_NAME, mtu);
+    }
+    fl_strlist_free(&dns);
+    fl_strlist_free(&split);
+    fl_net_plan_free(&plan);
+}
+
 /* ------------------------------------------------------------ report thread */
 
 static void *report_thread(void *arg) {
@@ -164,7 +252,13 @@ static void *report_thread(void *arg) {
         fl_vpn_lock_client(v);
         int code = fl_api_vpn_report(v->client, &v->node, v->opts.full, v->pub_b64, ip, "100", &r);
         fl_vpn_unlock_client(v);
+        if (code == FL_OK) {
+            const cJSON *setting = r.data ? cJSON_GetObjectItemCaseSensitive(r.data, "setting") : NULL;
+            if (!setting && r.root) setting = cJSON_GetObjectItemCaseSensitive(r.root, "setting");
+            apply_pushed_setting(v, setting);
+        }
         fl_resp_free(&r);
+        if (v->dev_up) fl_wg_dev_send_detect_ping(&v->dev);   /* 0x81 liveness/RTT */
         pthread_mutex_lock(&v->mu);
         if (code == FL_OK) v->st.reports_ok++; else v->st.reports_failed++;
         v->st.last_code = code;
@@ -206,6 +300,11 @@ static void teardown(fl_vpn *v) {
     free(v->resolv.content);
     v->resolv.content = NULL;
     fl_dns_proxy_stop(&v->dns);
+    if (v->peer_cfg_valid) {
+        fl_vpn_peer_cfg_free(&v->peer_cfg);
+        v->peer_cfg_valid = 0;
+    }
+    fl_strlist_free(&v->dns_local);
     if (v->net_up) {
         fl_net_down(&v->net, &v->opts.runner);
         v->net_up = 0;
@@ -360,7 +459,16 @@ int fl_vpn_connect(fl_vpn *v, const fl_vpn_node *node, const fl_vpn_opts *opts) 
         pcfg.full = opts->full;
         pcfg.direct = opts->proxy_direct;
         for (int i = 0; i < plan.routes4.n; i++) fl_strlist_add(&pcfg.routes4, plan.routes4.v[i]);
-        for (int i = 0; i < pc.dns.n; i++) fl_strlist_add(&pcfg.vpn_dns, pc.dns.v[i]);
+        for (int i = 0; i < plan.routes6.n; i++) fl_strlist_add(&pcfg.routes6, plan.routes6.v[i]);
+        {   /* plan.ipv6 is "addr/len"; the proxy wants the bare address */
+            char a6[80];
+            fl_strlcpy(a6, plan.ipv6, sizeof a6);
+            char *sl = strchr(a6, '/');
+            if (sl) *sl = 0;
+            pcfg.has_tun_ip6 = *a6 && inet_pton(AF_INET6, a6, pcfg.tun_ip6) == 1;
+        }
+        for (int i = 0; i < pc.dns.n; i++)
+            fl_strlist_add(strchr(pc.dns.v[i], ':') ? &pcfg.vpn_dns6 : &pcfg.vpn_dns, pc.dns.v[i]);
         for (int i = 0; i < pc.dns_split.n; i++) fl_strlist_add(&pcfg.split_domains, pc.dns_split.v[i]);
         fl_net_plan_free(&plan);
         fl_proxy *px = pcfg.tun_ip ? fl_proxy_start(&pcfg, sp[1], err, sizeof err) : NULL;
@@ -398,6 +506,12 @@ int fl_vpn_connect(fl_vpn *v, const fl_vpn_node *node, const fl_vpn_opts *opts) 
             dc.listen_ip = listen;
             dc.port = opts->dns_port ? opts->dns_port : 53;
             dc.all_to_vpn = opts->full || pc.dns_split.n == 0;
+            dc.on_learned = dns_learned;
+            dc.on_learned_user = v;
+            fl_strlcpy(v->dns_listen_str, listen, sizeof v->dns_listen_str);
+            v->dns_port_num = dc.port;
+            v->dns_all_to_vpn = dc.all_to_vpn;
+            fl_strlist_free(&v->dns_local);
             for (int i = 0; i < pc.dns.n; i++) fl_strlist_add(&dc.vpn_dns, pc.dns.v[i]);
             for (int i = 0; i < pc.dns_split.n; i++) fl_strlist_add(&dc.split_domains, pc.dns_split.v[i]);
             size_t len = 0;
@@ -409,7 +523,11 @@ int fl_vpn_connect(fl_vpn *v, const fl_vpn_node *node, const fl_vpn_opts *opts) 
                 fclose(f);
                 fl_strlist orig = {0};
                 fl_resolv_parse_nameservers(buf, &orig);
-                for (int i = 0; i < orig.n; i++) if (strcmp(orig.v[i], listen)) fl_strlist_add(&dc.local_dns, orig.v[i]);
+                for (int i = 0; i < orig.n; i++)
+                    if (strcmp(orig.v[i], listen)) {
+                        fl_strlist_add(&dc.local_dns, orig.v[i]);
+                        fl_strlist_add(&v->dns_local, orig.v[i]);
+                    }
                 fl_strlist_free(&orig);
             }
             int drc = fl_dns_proxy_start(&v->dns, &dc, err, sizeof err);
@@ -455,13 +573,16 @@ int fl_vpn_connect(fl_vpn *v, const fl_vpn_node *node, const fl_vpn_opts *opts) 
     int prc = fl_wg_peer_init(&peer, priv, pc.server_pub, pc.has_psk ? pc.psk : NULL,
                               fl_wg_identifier_for(pc.protocol_version));
     fl_secure_zero(priv, sizeof priv);
-    fl_vpn_peer_cfg_free(&pc);
     if (prc || fl_wg_dev_start(&v->dev, &peer, data_fd, udp, tcp, (fl_wg_proto)proto)) {
         fl_wg_peer_wipe(&peer);
         fl_wg_transport_destroy(udp);
         fl_wg_transport_destroy(tcp);
+        fl_vpn_peer_cfg_free(&pc);
         return fail(v, "cannot start the WireGuard data plane");
     }
+    v->peer_cfg = pc;            /* retained for server-pushed updates */
+    v->peer_cfg_valid = 1;
+    memset(&pc, 0, sizeof pc);
     fl_wg_peer_wipe(&peer);
     pthread_mutex_lock(&v->mu);
     v->dev_up = 1;
@@ -483,6 +604,7 @@ int fl_vpn_connect(fl_vpn *v, const fl_vpn_node *node, const fl_vpn_opts *opts) 
     }
 
     /* ---- connected */
+    fl_wg_dev_send_detect_ping(&v->dev);
     v->rep_stop = 0;
     if (pthread_create(&v->rep_thread, NULL, report_thread, v) == 0) v->rep_running = 1;
     pthread_mutex_lock(&v->mu);

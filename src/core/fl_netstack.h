@@ -1,4 +1,4 @@
-/* fl_netstack.h - a minimal user-space IPv4 TCP/UDP endpoint (phase F3,
+/* fl_netstack.h - a minimal user-space IPv4/IPv6 TCP/UDP endpoint (phase F3,
  * "proxy mode").
  *
  * Proxy mode exposes the FeiLian tunnel as a local SOCKS5/HTTP proxy without
@@ -9,19 +9,16 @@
  * UDP datagrams from it.
  *
  * Scope (deliberately small, active-open client only):
- *   IPv4 only; no IP fragmentation/reassembly (fragments are dropped; DF is
- *   set on output); TCP: active open, MSS option, in-order receive (an
- *   out-of-order segment is dropped and re-ACKed, the peer retransmits), a
- *   fixed 64 KiB receive window without window scaling, go-back-N
- *   retransmission with an RFC 6298 RTO, fast retransmit on 3 duplicate ACKs,
- *   zero-window probing, FIN/RST handling, short TIME_WAIT; no SACK, no
- *   timestamps, no congestion control beyond the peer window (the tunnel's
- *   gateway is the only peer). UDP: send/receive by local port (used for DNS).
- *   ICMP is ignored.
+ *   IPv4 and IPv6 (IPv6 once fl_ns_set_ipv6() supplies the tunnel address);
+ *   bounded fragment reassembly for both, and outbound fragmentation of
+ *   oversized UDP datagrams; TCP: active open, MSS + window scaling + SACK
+ *   options, out-of-order receive buffering with SACK blocks, SACK-guided
+ *   retransmission, Reno-style congestion control (slow start / AIMD,
+ *   ssthresh on loss), RFC 6298 RTO, fast retransmit, zero-window probing,
+ *   FIN/RST handling, short TIME_WAIT; no timestamps. UDP: send/receive by
+ *   local port (DNS and the SOCKS5 UDP relay). ICMP is ignored.
  *
- * Not thread-safe: one thread (the proxy loop) drives it. No callbacks into
- * TCP from inside input: the owner polls connection state after
- * fl_ns_input()/fl_ns_tick(). */
+ */
 #ifndef FL_NETSTACK_H
 #define FL_NETSTACK_H
 
@@ -31,10 +28,12 @@
 typedef struct fl_ns fl_ns;
 typedef struct fl_ns_tcp fl_ns_tcp;
 
-/* emit one IPv4 packet towards the tunnel */
+/* emit one IP packet towards the tunnel */
 typedef void (*fl_ns_output_fn)(void *user, const uint8_t *pkt, size_t n);
 /* a UDP datagram arrived for local port lport (src/sport are the sender) */
 typedef void (*fl_ns_udp_fn)(void *user, uint16_t lport, uint32_t src, uint16_t sport, const uint8_t *d, size_t n);
+/* IPv6 variant: src is 16 bytes, network order */
+typedef void (*fl_ns_udp6_fn)(void *user, uint16_t lport, const uint8_t src[16], uint16_t sport, const uint8_t *d, size_t n);
 
 typedef enum fl_ns_tcp_state {
     FL_TCP_CLOSED = 0, FL_TCP_SYN_SENT, FL_TCP_ESTABLISHED, FL_TCP_FIN_WAIT_1, FL_TCP_FIN_WAIT_2,
@@ -45,6 +44,7 @@ typedef struct fl_ns_stats {
     uint64_t pkts_in, pkts_out, bytes_in, bytes_out;
     uint64_t dropped;          /* malformed / not for us / bad checksum / fragments */
     uint64_t retransmits;
+    uint64_t frags_in, frags_out, reassembled;
     uint64_t tcp_opened, tcp_active;
 } fl_ns_stats;
 
@@ -52,9 +52,13 @@ typedef struct fl_ns_stats {
 fl_ns *fl_ns_new(uint32_t local_ip, int mtu, fl_ns_output_fn out, void *out_user);
 void   fl_ns_free(fl_ns *ns);
 void   fl_ns_set_udp_handler(fl_ns *ns, fl_ns_udp_fn fn, void *user);
+void   fl_ns_set_udp6_handler(fl_ns *ns, fl_ns_udp6_fn fn, void *user);
+/* set/replace the IPv6 tunnel address (16 bytes, network order); NULL clears */
+void   fl_ns_set_ipv6(fl_ns *ns, const uint8_t addr[16]);
+int    fl_ns_has_ipv6(const fl_ns *ns);
 void   fl_ns_stats_get(const fl_ns *ns, fl_ns_stats *out);
 
-/* feed one IPv4 packet received from the tunnel */
+/* feed one IP packet received from the tunnel */
 void   fl_ns_input(fl_ns *ns, const uint8_t *pkt, size_t n, long long now_ms);
 /* run timers (retransmission, probes, TIME_WAIT, orphan cleanup) */
 void   fl_ns_tick(fl_ns *ns, long long now_ms);
@@ -63,6 +67,8 @@ long long fl_ns_next_deadline(const fl_ns *ns);
 
 /* ---- TCP (dst / ports in host byte order) */
 fl_ns_tcp *fl_ns_tcp_connect(fl_ns *ns, uint32_t dst, uint16_t dport, long long now_ms);
+/* dst is 16 bytes, network order; needs fl_ns_set_ipv6() first */
+fl_ns_tcp *fl_ns_tcp_connect6(fl_ns *ns, const uint8_t dst[16], uint16_t dport, long long now_ms);
 fl_ns_tcp_state fl_ns_tcp_get_state(const fl_ns_tcp *t);
 /* 0, or ECONNREFUSED / ECONNRESET / ETIMEDOUT */
 int    fl_ns_tcp_error(const fl_ns_tcp *t);
@@ -87,6 +93,7 @@ uint16_t fl_ns_tcp_local_port(const fl_ns_tcp *t);
 
 /* ---- UDP: 0 ok, -1 too large / bad args */
 int fl_ns_udp_send(fl_ns *ns, uint16_t sport, uint32_t dst, uint16_t dport, const uint8_t *d, size_t n);
+int fl_ns_udp_send6(fl_ns *ns, uint16_t sport, const uint8_t dst[16], uint16_t dport, const uint8_t *d, size_t n);
 
 /* ---- helpers (pure; tests build packets with them) */
 uint16_t fl_inet_checksum(const uint8_t *p, size_t n, uint32_t initial);
@@ -94,5 +101,9 @@ uint16_t fl_inet_checksum(const uint8_t *p, size_t n, uint32_t initial);
 uint16_t fl_l4_checksum(uint32_t src, uint32_t dst, uint8_t proto, const uint8_t *seg, size_t n);
 /* 1 when ip (host order) is inside "a.b.c.d/len" (or a bare address) */
 int fl_ipv4_in_cidr(uint32_t ip, const char *cidr);
+/* TCP/UDP checksum incl. the IPv6 pseudo header (addresses network order) */
+uint16_t fl_l4_checksum6(const uint8_t src[16], const uint8_t dst[16], uint8_t proto, const uint8_t *seg, size_t n);
+/* 1 when addr (16 bytes) is inside "fd00::/8" (or a bare address) */
+int fl_ipv6_in_cidr(const uint8_t addr[16], const char *cidr);
 
 #endif

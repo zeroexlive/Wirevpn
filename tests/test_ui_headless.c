@@ -131,6 +131,9 @@ int main(void) {
              NEXT("{\"action\":\"2FA\",\"auth_list\":[\"mobile\",\"otp\"],\"mobile\":\"138****0000\"}"), NULL);
     mock_add(&m, "/api/v1/login/mfa/verify", 200, NEXT("{\"action\":\"GoToLink\",\"link\":\"Home\"}"), NULL);
     mock_add(&m, "/api/v1/config/client", 200, "{\"code\":0,\"data\":{}}", NULL);
+    /* post-login EULA check (nothing unsigned) runs before the VPN list */
+    mock_add(&m, "/api/v1/config/agreement", 200, "{\"code\":0,\"data\":{\"enable\":true}}", NULL);
+    mock_add(&m, "/api/v2/agreement/signlist", 200, "{\"code\":0,\"data\":[]}", NULL);
     mock_add(&m, "/api/vpn/list", 200,
              "{\"code\":0,\"data\":[{\"id\":1,\"name\":\"hk\",\"display_name\":\"Hong Kong\",\"ip\":\"1.2.3.4\","
              "\"vpn_port\":8001,\"api_port\":8443,\"protocol_mode\":2,\"mode\":1}]}", NULL);
@@ -172,16 +175,23 @@ int main(void) {
     key(CUI_KEY_ENTER);
     settle();
     CHECK_INT(S.login.step, FL_STEP_DONE);
+    CHECK_INT(S.login.eula_checked, 1);
     CHECK(S.vpn_loaded);
     CHECK_INT(S.vpn.count, 1);
     frames(2);
     snapshot("04_gateways");
     CHECK_INT(mock_pending(&m), 0);
 
-    /* every other screen renders without touching the network */
+    /* every other screen renders without touching the network
+     * (QR/SSO poll inactive here, so no poll job fires) */
+    S.login.qr_url = strdup("https://vpn.acme.test/scan?token=tok");
+    S.login.sso_url = strdup("https://idp.example/auth?x=1");
+    S.login.sso_alias = strdup("lark");
     static const fl_login_step steps[] = { FL_STEP_CODE_SENT, FL_STEP_CHANGE_PASSWORD, FL_STEP_RADIUS_CHALLENGE,
-                                           FL_STEP_SELECT_USER, FL_STEP_WEBVIEW, FL_STEP_ERROR };
-    static const char *names[] = { "05_code", "06_change_pw", "07_radius", "08_select", "09_webview", "10_error" };
+                                           FL_STEP_SELECT_USER, FL_STEP_WEBVIEW, FL_STEP_ERROR,
+                                           FL_STEP_QR, FL_STEP_SSO };
+    static const char *names[] = { "05_code", "06_change_pw", "07_radius", "08_select", "09_webview", "10_error",
+                                   "11_qr", "12_sso" };
     int before = m.nreqs;
     for (size_t i = 0; i < sizeof steps / sizeof steps[0]; i++) {
         S.login.step = steps[i];

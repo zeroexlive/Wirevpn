@@ -62,6 +62,13 @@ static void run_job(void *p) {
     case FL_JOB_CHANGE_PW:   rc = fl_login_change_password(l, s->job_b); break;
     case FL_JOB_SKIP_PW:     rc = fl_login_skip_change_password(l); break;
     case FL_JOB_RADIUS:      rc = fl_login_radius_answer(l, s->job_b); break;
+    case FL_JOB_QR_START:    rc = fl_login_qr_start(l); break;
+    case FL_JOB_QR_POLL:     rc = fl_login_qr_poll(l); break;
+    case FL_JOB_QR_REFRESH:  rc = fl_login_qr_refresh(l); break;
+    case FL_JOB_SSO_START:   rc = fl_login_sso_start(l, s->job_a[0] ? s->job_a : NULL); break;
+    case FL_JOB_SSO_POLL:    rc = fl_login_sso_poll(l); break;
+    case FL_JOB_SSO_CALLBACK: rc = fl_login_sso_callback_url(l, s->job_a); break;
+    case FL_JOB_EULA:        rc = fl_login_eula_check(l); break;
     case FL_JOB_LOGOUT:      rc = fl_login_logout(l); break;
     case FL_JOB_VPN_LIST: {
         fl_resp r;
@@ -95,14 +102,21 @@ static void refresh_labels(fl_ui_state *s) {
         s->tenant_label[0] = 0;
     fl_strlcpy(s->status, s->login.message, sizeof s->status);
     fl_strlcpy(s->warn, s->client.warn, sizeof s->warn);
+    /* UI-owned copy of the QR/SSO link, safe to draw while a poll runs */
+    const char *pl = s->login.step == FL_STEP_QR ? s->login.qr_url
+                   : s->login.step == FL_STEP_SSO ? s->login.sso_url : NULL;
+    fl_strlcpy(s->poll_link, pl ? pl : "", sizeof s->poll_link);
 }
 
 static int submit(fl_ui_state *s, fl_job_kind k) {
     if (!s->worker_ok) return -1;
     s->job = k;
     if (fl_worker_submit(&s->worker, run_job, s)) return -1;
-    /* VPN jobs report through the tunnel panel; keep the login status line */
-    if (k != FL_JOB_VPN_CONNECT && k != FL_JOB_VPN_DISCONNECT) fl_strlcpy(s->status, "Working…", sizeof s->status);
+    /* VPN jobs report through the tunnel panel; poll jobs keep the
+     * waiting status (and the link) on screen */
+    if (k != FL_JOB_VPN_CONNECT && k != FL_JOB_VPN_DISCONNECT &&
+        k != FL_JOB_QR_POLL && k != FL_JOB_SSO_POLL)
+        fl_strlcpy(s->status, "Working…", sizeof s->status);
     return 0;
 }
 
@@ -113,13 +127,22 @@ static void after_job(fl_ui_state *s) {
         fl_secure_zero(s->in_otp, sizeof s->in_otp);
         return;   /* the tunnel panel reports the outcome; keep the login status line */
     }
-    if (s->login.step == FL_STEP_DONE && (k != FL_JOB_VPN_LIST && k != FL_JOB_LOGOUT)) {
-        /* just signed in (or session resumed): load gateways */
+    if (s->login.step == FL_STEP_DONE && k != FL_JOB_VPN_LIST && k != FL_JOB_LOGOUT &&
+        k != FL_JOB_EULA) {
+        /* just signed in (or session resumed): EULA check/sign first
+         * (best effort), then load gateways */
+        refresh_labels(s);
+        submit(s, FL_JOB_EULA);
+        return;
+    }
+    if (s->login.step == FL_STEP_DONE && k == FL_JOB_EULA) {
         refresh_labels(s);
         s->vpn_loaded = 0;
         submit(s, FL_JOB_VPN_LIST);
         return;
     }
+    if ((s->login.step == FL_STEP_QR || s->login.step == FL_STEP_SSO) && s->login.poll_active)
+        s->poll_next = (long long)time(NULL) + (s->login.step == FL_STEP_QR ? 2 : 1);
     if (k == FL_JOB_COMPANY || k == FL_JOB_START) prefer_email(s);
     if (k == FL_JOB_VPN_LIST) s->vpn_loaded = 1;
     if (k == FL_JOB_LOGOUT) { fl_vpn_list_free(&s->vpn); s->vpn_loaded = 0; }
@@ -169,6 +192,7 @@ void fl_ui_shutdown(fl_ui_state *s) {
     fl_secure_zero(s->in_secret, sizeof s->in_secret);
     fl_secure_zero(s->in_secret2, sizeof s->in_secret2);
     fl_secure_zero(s->in_upstream, sizeof s->in_upstream);
+    fl_secure_zero(s->in_callback, sizeof s->in_callback);
     fl_config_free(&s->cfg);
 }
 
@@ -260,15 +284,32 @@ static void screen_choose(cui_ctx *ui, fl_ui_state *s) {
     if (s->method_tab >= n) s->method_tab = 0;
 
     cui_heading(ui, "Sign in", 2);
-    cui_secondary(ui, "Enter your e-mail and password.");
     if (n > 1) cui_segmented(ui, "methods", labels, n, &s->method_tab, .full_width = true);
     fl_login_method m = n ? tabs[s->method_tab].m : FL_METHOD_PASSWORD;
 
-    if (m == FL_METHOD_QR || m == FL_METHOD_SSO) {
-        cui_empty_state(ui, m == FL_METHOD_QR ? "QR-code login" : "Single sign-on",
-                        .description = "Not implemented in this version. Choose another method.");
+    if (m == FL_METHOD_QR) {
+        cui_secondary(ui, "Scan a QR code with the FeiLian app on your phone.");
+        if (cui_button(ui, "Show QR code", .variant = CUI_BUTTON_PRIMARY)) submit(s, FL_JOB_QR_START);
         return;
     }
+    if (m == FL_METHOD_SSO) {
+        cui_secondary(ui, "Sign in with your identity provider in a browser.");
+        if (l->sso_alias_count > 1) {
+            if (s->sso_idx >= l->sso_alias_count) s->sso_idx = 0;
+            cui_segmented(ui, "sso_alias", (const char *const *)l->sso_aliases, l->sso_alias_count,
+                          &s->sso_idx, .full_width = true);
+        } else if (l->sso_alias_count == 1) {
+            cui_textf(ui, "Provider: %s", l->sso_aliases[0]);
+        }
+        if (cui_button(ui, "Continue with SSO", .variant = CUI_BUTTON_PRIMARY)) {
+            const char *alias = l->sso_alias_count ? l->sso_aliases[s->sso_idx < l->sso_alias_count ? s->sso_idx : 0]
+                                                   : "";
+            fl_strlcpy(s->job_a, alias, sizeof s->job_a);
+            submit(s, FL_JOB_SSO_START);
+        }
+        return;
+    }
+    cui_secondary(ui, "Enter your e-mail and password.");
 
     if ((m == FL_METHOD_PASSWORD || m == FL_METHOD_OTP) && l->account_type_count > 1)
         cui_select(ui, "acctype", (const char *const *)l->account_types, l->account_type_count,
@@ -421,6 +462,55 @@ static void screen_webview(cui_ctx *ui, fl_ui_state *s) {
         cui_copy_button(ui, "copylink", s->login.link);
     }
     if (cui_button(ui, "Back to sign in")) fl_login_back(&s->login);
+}
+
+static void screen_qr(cui_ctx *ui, fl_ui_state *s) {
+    cui_heading(ui, "QR-code login", 2);
+    cui_secondary(ui, "Scan this code with the FeiLian app, then confirm on your phone. "
+                      "A fresh code is fetched automatically when this one expires.");
+    const char *link = s->login.qr_url ? s->login.qr_url : s->poll_link;
+    if (link && *link) {
+        cui_text(ui, link);
+        cui_copy_button(ui, "copyqr", link);
+    }
+    cui_row(ui, .gap = 8) {
+        if (cui_button(ui, "Back")) { fl_login_back(&s->login); refresh_labels(s); }
+        if (cui_button(ui, "New code")) submit(s, FL_JOB_QR_REFRESH);
+        if (cui_button(ui, "Check now", .variant = CUI_BUTTON_PRIMARY,
+                       .disabled = !s->login.poll_active))
+            submit(s, FL_JOB_QR_POLL);
+    }
+}
+
+static void screen_sso(cui_ctx *ui, fl_ui_state *s) {
+    cui_heading(ui, "Single sign-on", 2);
+    cui_secondary(ui, "Open this link in your browser and sign in there. This window "
+                      "checks automatically; if the browser hands back a corplink:// "
+                      "callback URL, paste it below.");
+    if (s->login.sso_alias) cui_textf(ui, "Provider: %s", s->login.sso_alias);
+    const char *link = s->login.sso_url ? s->login.sso_url : s->poll_link;
+    if (link && *link) {
+        cui_text(ui, link);
+        cui_copy_button(ui, "copysso", link);
+    }
+    int f = cui_input(ui, "callback", s->in_callback, sizeof s->in_callback,
+                      .label = "Callback URL (optional)", .placeholder = "corplink://login/callback?…");
+    cui_row(ui, .gap = 8) {
+        if (cui_button(ui, "Back")) {
+            fl_secure_zero(s->in_callback, sizeof s->in_callback);
+            fl_login_back(&s->login);
+            refresh_labels(s);
+        }
+        bool go = cui_button(ui, "Submit callback", .disabled = !s->in_callback[0]);
+        if ((go || (f & CUI_SUBMITTED)) && s->in_callback[0]) {
+            fl_strlcpy(s->job_a, s->in_callback, sizeof s->job_a);
+            fl_secure_zero(s->in_callback, sizeof s->in_callback);
+            submit(s, FL_JOB_SSO_CALLBACK);
+        }
+        if (cui_button(ui, "Check now", .variant = CUI_BUTTON_PRIMARY,
+                       .disabled = !s->login.poll_active))
+            submit(s, FL_JOB_SSO_POLL);
+    }
 }
 
 static void screen_error(cui_ctx *ui, fl_ui_state *s) {
@@ -587,7 +677,18 @@ static void tunnel_panel(cui_ctx *ui, fl_ui_state *s, int busy) {
 void fl_ui_frame(cui_ctx *ui, fl_ui_state *s) {
     if (s->worker_ok && fl_worker_take_done(&s->worker)) after_job(s);
     int busy = s->worker_ok && fl_worker_busy(&s->worker);
+    /* QR/SSO waiting: one short poll job every 2 s / 1 s; between polls
+     * the link screen below stays drawn and interactive */
+    if (!busy && s->worker_ok && s->login.poll_active &&
+        (s->login.step == FL_STEP_QR || s->login.step == FL_STEP_SSO) &&
+        (long long)time(NULL) >= s->poll_next) {
+        if (submit(s, s->login.step == FL_STEP_QR ? FL_JOB_QR_POLL : FL_JOB_SSO_POLL) == 0)
+            busy = 1;
+    }
     if (busy) cui_request_wakeup(ui, 0.1f);   /* poll the worker; the loop otherwise sleeps */
+    else if (s->login.poll_active &&
+             (s->login.step == FL_STEP_QR || s->login.step == FL_STEP_SSO))
+        cui_request_wakeup(ui, 0.5f);         /* wake to fire the next poll */
     else if (s->tunnel_ok) {
         fl_vpn_status vs;
         fl_vpn_status_get(&s->tunnel, &vs);
@@ -612,10 +713,18 @@ void fl_ui_frame(cui_ctx *ui, fl_ui_state *s) {
             } else if (vpn_job_running) {
                 /* the tunnel panel above shows the progress */
             } else if (busy) {
-                /* the worker owns the core state: draw nothing that reads it */
+                /* the worker owns the core state: draw nothing that reads it
+                 * (poll_link/status are UI-owned copies) */
                 cui_row(ui, .gap = 10) {
                     cui_spinner(ui, 18);
-                    cui_label(ui, "Working…");
+                    cui_label(ui, s->status[0] ? s->status : "Working…");
+                }
+                if (s->poll_link[0] &&
+                    (s->job == FL_JOB_QR_START || s->job == FL_JOB_QR_POLL ||
+                     s->job == FL_JOB_QR_REFRESH || s->job == FL_JOB_SSO_START ||
+                     s->job == FL_JOB_SSO_POLL || s->job == FL_JOB_SSO_CALLBACK)) {
+                    cui_text(ui, s->poll_link);
+                    cui_copy_button(ui, "copypoll", s->poll_link);
                 }
             } else {
                 status_line(ui, s);
@@ -629,10 +738,13 @@ void fl_ui_frame(cui_ctx *ui, fl_ui_state *s) {
                 case FL_STEP_SELECT_USER:     screen_select_user(ui, s); break;
                 case FL_STEP_WEBVIEW:         screen_webview(ui, s); break;
                 case FL_STEP_ERROR:           screen_error(ui, s); break;
+                case FL_STEP_QR:              screen_qr(ui, s); break;
+                case FL_STEP_SSO:             screen_sso(ui, s); break;
                 case FL_STEP_DONE:            screen_gateways(ui, s); break;
                 }
                 if (s->login.step == FL_STEP_CHOOSE) os_selector(ui, s);
-                if (s->login.step != FL_STEP_NEED_COMPANY && s->login.step != FL_STEP_DONE) {
+                if (s->login.step != FL_STEP_NEED_COMPANY && s->login.step != FL_STEP_DONE &&
+                    s->login.step != FL_STEP_QR && s->login.step != FL_STEP_SSO) {
                     if (cui_link(ui, "Use a different company")) s->login.step = FL_STEP_NEED_COMPANY;
                 }
             }

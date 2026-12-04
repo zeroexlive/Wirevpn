@@ -24,7 +24,10 @@ typedef enum fl_job_kind {
     FL_JOB_NONE = 0, FL_JOB_COMPANY, FL_JOB_START, FL_JOB_PASSWORD, FL_JOB_TOTP, FL_JOB_CODE_SEND,
     FL_JOB_CODE_VERIFY, FL_JOB_MFA_SEND, FL_JOB_MFA_VERIFY, FL_JOB_SELECT, FL_JOB_CHANGE_PW, FL_JOB_SKIP_PW,
     FL_JOB_RADIUS, FL_JOB_VPN_LIST, FL_JOB_LOGOUT,
-    FL_JOB_VPN_CONNECT, FL_JOB_VPN_DISCONNECT
+    FL_JOB_VPN_CONNECT, FL_JOB_VPN_DISCONNECT,
+    FL_JOB_QR_START, FL_JOB_QR_POLL, FL_JOB_QR_REFRESH,
+    FL_JOB_SSO_START, FL_JOB_SSO_POLL, FL_JOB_SSO_CALLBACK,
+    FL_JOB_EULA
 } fl_job_kind;
 
 typedef struct fl_ui_state {
@@ -39,12 +42,14 @@ typedef struct fl_ui_state {
     int job_rc;
     int job_method;
     int job_index;
-    char job_a[256], job_b[256], job_c[256];
+    char job_a[1024], job_b[256], job_c[256];   /* job_a: account / alias / callback URL */
 
     /* UI-owned copies, refreshed after each job, safe to draw while busy */
     char tenant_label[256];
     char status[512];
     char warn[256];
+    char poll_link[1024];     /* QR/SSO link to keep showing while a poll job runs */
+    long long poll_next;      /* unix seconds: next automatic QR/SSO poll */
 
     /* inputs */
     char in_company[128];
@@ -55,6 +60,8 @@ typedef struct fl_ui_state {
     int method_tab;           /* index into the visible method list */
     int account_type_idx;
     int mfa_idx;
+    int sso_idx;              /* index into login.sso_aliases */
+    char in_callback[1024];   /* pasted corplink:// SSO callback URL */
 
     /* gateways */
     fl_vpn_list vpn;

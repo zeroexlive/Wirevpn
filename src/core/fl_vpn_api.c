@@ -95,6 +95,48 @@ int fl_vpn_peer_cfg_parse(const cJSON *d, fl_vpn_peer_cfg *o, char *err, size_t 
     return 0;
 }
 
+static int replace_list(fl_strlist *l, const cJSON *s, const char *key) {
+    const cJSON *v = cJSON_GetObjectItemCaseSensitive(s, key);
+    if (!v) return 0;
+    fl_strlist_free(l);
+    add_list(l, v);
+    return 1;
+}
+
+int fl_vpn_peer_cfg_merge_setting(fl_vpn_peer_cfg *p, const cJSON *s) {
+    if (!p || !cJSON_IsObject(s)) return 0;
+    int changed = 0;
+    const cJSON *mtu = cJSON_GetObjectItemCaseSensitive(s, "vpn_mtu");
+    if (mtu) {
+        int v = fl_json_int(s, "vpn_mtu", 0);
+        if (v > 0 && v != p->mtu) { p->mtu = v; changed |= FL_VPN_UPDATE_MTU; }
+    }
+    if (cJSON_GetObjectItemCaseSensitive(s, "vpn_dns") ||
+        cJSON_GetObjectItemCaseSensitive(s, "vpn_dns_backup")) {
+        fl_strlist_free(&p->dns);
+        add_list(&p->dns, cJSON_GetObjectItemCaseSensitive(s, "vpn_dns"));
+        add_list(&p->dns, cJSON_GetObjectItemCaseSensitive(s, "vpn_dns_backup"));
+        changed |= FL_VPN_UPDATE_DNS;
+    }
+    if (replace_list(&p->dns_split, s, "vpn_dns_domain_split")) changed |= FL_VPN_UPDATE_DNS;
+    int routes = 0;
+    routes |= replace_list(&p->route_split, s, "vpn_route_split");
+    routes |= replace_list(&p->route_full, s, "vpn_route_full");
+    routes |= replace_list(&p->v6_split, s, "v6_route_split");
+    routes |= replace_list(&p->v6_full, s, "v6_route_full");
+    if (cJSON_GetObjectItemCaseSensitive(s, "exclude_route") ||
+        cJSON_GetObjectItemCaseSensitive(s, "vpn_global_exclude")) {
+        fl_strlist_free(&p->exclude_route);
+        add_list(&p->exclude_route, cJSON_GetObjectItemCaseSensitive(s, "exclude_route"));
+        const cJSON *ge = cJSON_GetObjectItemCaseSensitive(s, "vpn_global_exclude");
+        if (cJSON_IsObject(ge)) add_list(&p->exclude_route, cJSON_GetObjectItemCaseSensitive(ge, "ips"));
+        routes = 1;
+    }
+    if (routes) changed |= FL_VPN_UPDATE_ROUTES;
+    if (replace_list(&p->search_domain, s, "search_domain")) changed |= FL_VPN_UPDATE_SEARCH;
+    return changed;
+}
+
 int fl_api_vpn_ping(fl_client *c, const fl_vpn_node *n, fl_resp *out) {
     char *url = fl_vpn_node_url(n, "/vpn/ping");
     int rc = fl_api_call(c, "GET", FL_HOST_NODE, url, NULL, 0, NULL, out);

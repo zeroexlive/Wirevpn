@@ -27,8 +27,11 @@
 #define T_CONNECT     35000
 #define T_DNS_TRY     2000
 #define DNS_PORT_BASE 33000
+#define UDP_PORT_BASE 40000   /* tunnel-side UDP ASSOCIATE ports, + slot */
+#define MAX_UDP_DST   16
+#define T_UDP_IDLE    600000
 
-enum { C_FREE = 0, C_HELLO, C_SOCKS_REQ, C_HTTP_HEAD, C_RESOLVING, C_CONNECTING, C_RELAY };
+enum { C_FREE = 0, C_HELLO, C_SOCKS_REQ, C_HTTP_HEAD, C_RESOLVING, C_CONNECTING, C_RELAY, C_UDP_ASSOC };
 enum { K_UNKNOWN = 0, K_SOCKS, K_HTTP_CONNECT, K_HTTP_PLAIN };
 
 typedef struct pclient {
@@ -55,6 +58,21 @@ typedef struct pclient {
     size_t uplen, downlen;
     int client_eof, remote_eof, up_shut, down_shut;
     int failed;
+    /* UDP ASSOCIATE */
+    struct sockaddr_storage peer;      /* TCP control-connection peer */
+    int udp_fd;                        /* relay socket the client sends to */
+    struct sockaddr_storage udp_client;
+    int udp_client_set;
+    int udp_expect_v6;
+    uint32_t udp_expect_ip;
+    uint8_t udp_expect_ip6[16];
+    uint16_t udp_expect_port;
+    struct { int v6; uint32_t ip4; uint8_t ip6[16]; uint16_t port; int fd; } udp_sent[MAX_UDP_DST];
+    int udp_nsent;
+    uint8_t *udp_pend;                 /* datagram waiting on domain resolution */
+    size_t udp_pend_len;
+    uint16_t udp_pend_port;
+    int udp_pend_resolving;
 } pclient;
 
 /* resolver channel shared with helper threads (refcounted so a slow
@@ -97,6 +115,7 @@ struct fl_proxy {
     pthread_mutex_t mu;        /* guards st */
     fl_proxy_stats st;
     uint8_t pkt[65536];
+    uint8_t udp_buf[65536];
 };
 
 static long long now_ms(void) {
@@ -112,7 +131,9 @@ static void set_nonblock(int fd) {
 
 void fl_proxy_cfg_free(fl_proxy_cfg *c) {
     fl_strlist_free(&c->routes4);
+    fl_strlist_free(&c->routes6);
     fl_strlist_free(&c->vpn_dns);
+    fl_strlist_free(&c->vpn_dns6);
     fl_strlist_free(&c->split_domains);
 }
 
@@ -125,6 +146,18 @@ int fl_proxy_route_tunnel(const fl_proxy_cfg *cfg, uint32_t ip) {
     if (cfg->full) return 1;
     for (int i = 0; i < cfg->routes4.n; i++) if (fl_ipv4_in_cidr(ip, cfg->routes4.v[i])) return 1;
     for (int i = 0; i < cfg->vpn_dns.n; i++) if (fl_ipv4_in_cidr(ip, cfg->vpn_dns.v[i])) return 1;
+    return !cfg->direct;
+}
+
+static int route6_explicit(const fl_proxy_cfg *cfg, const uint8_t addr[16]) {
+    for (int i = 0; i < cfg->routes6.n; i++) if (fl_ipv6_in_cidr(addr, cfg->routes6.v[i])) return 1;
+    for (int i = 0; i < cfg->vpn_dns6.n; i++) if (fl_ipv6_in_cidr(addr, cfg->vpn_dns6.v[i])) return 1;
+    return 0;
+}
+
+int fl_proxy_route_tunnel6(const fl_proxy_cfg *cfg, const uint8_t addr[16]) {
+    if (cfg->full) return 1;
+    if (route6_explicit(cfg, addr)) return 1;
     return !cfg->direct;
 }
 
@@ -272,13 +305,17 @@ static void client_close(fl_proxy *p, pclient *c) {
         c->tcp = NULL;
     }
     if (c->rfd >= 0) close(c->rfd);
+    if (c->udp_fd >= 0) close(c->udp_fd);
+    for (int i = 0; i < MAX_UDP_DST; i++) if (c->udp_sent[i].fd >= 0) close(c->udp_sent[i].fd);
+    free(c->udp_pend);
     if (c->fd >= 0) close(c->fd);
     if (c->failed) stat_add(p, &p->st.conns_failed);
     free(c->up);
     free(c->down);
     fl_secure_zero(c->head, sizeof c->head);
     memset(c, 0, sizeof *c);
-    c->fd = c->rfd = -1;
+    c->fd = c->rfd = c->udp_fd = -1;
+    for (int i = 0; i < MAX_UDP_DST; i++) c->udp_sent[i].fd = -1;
     c->state = C_FREE;
 }
 
@@ -307,6 +344,13 @@ static void socks_reply(pclient *c, uint8_t rep, uint32_t bind_ip, uint16_t bind
     *n = 10;
 }
 
+static void socks_reply6(uint8_t rep, const uint8_t bind_ip[16], uint16_t bind_port, uint8_t *out, size_t *n) {
+    out[0] = 5; out[1] = rep; out[2] = 0; out[3] = 4;
+    memcpy(out + 4, bind_ip, 16);
+    out[20] = (uint8_t)(bind_port >> 8); out[21] = (uint8_t)bind_port;
+    *n = 22;
+}
+
 static void fail_reply(fl_proxy *p, pclient *c, int err) {
     if (c->kind == K_SOCKS) {
         uint8_t rep = err == ECONNREFUSED ? 5 : err == ENETUNREACH ? 3 : err == EAFNOSUPPORT ? 8
@@ -324,7 +368,12 @@ static void fail_reply(fl_proxy *p, pclient *c, int err) {
 }
 
 static void connected_ok(fl_proxy *p, pclient *c) {
-    if (c->kind == K_SOCKS) {
+    if (c->kind == K_SOCKS && c->via_tunnel && c->v6) {
+        uint8_t r[22];
+        size_t n;
+        socks_reply6(0, p->cfg.tun_ip6, c->tcp ? fl_ns_tcp_local_port(c->tcp) : 0, r, &n);
+        queue_down(c, r, n);
+    } else if (c->kind == K_SOCKS) {
         uint8_t r[10];
         size_t n;
         uint32_t bip = c->via_tunnel ? p->cfg.tun_ip : 0;
@@ -349,8 +398,17 @@ static void start_connect(fl_proxy *p, pclient *c) {
         if (!c->tcp) fail_reply(p, c, ENOMEM);
         return;
     }
-    if (c->v6 && !p->cfg.direct && !p->cfg.full) { fail_reply(p, c, EAFNOSUPPORT); return; }
-    if (c->v6 && p->cfg.full) { fail_reply(p, c, EAFNOSUPPORT); return; }   /* tunnel is IPv4-only here */
+    if (c->v6 && p->cfg.has_tun_ip6 && fl_proxy_route_tunnel6(&p->cfg, c->ip6.s6_addr)) {
+        c->via_tunnel = 1;
+        c->tcp = fl_ns_tcp_connect6(p->ns, c->ip6.s6_addr, c->port, now);
+        if (!c->tcp) fail_reply(p, c, ENOMEM);
+        return;
+    }
+    if (c->v6 && (p->cfg.full || !p->cfg.direct || route6_explicit(&p->cfg, c->ip6.s6_addr))) {
+        /* must use the tunnel but no IPv6 tunnel address was provided */
+        fail_reply(p, c, EAFNOSUPPORT);
+        return;
+    }
     struct sockaddr_storage ss;
     socklen_t sl;
     memset(&ss, 0, sizeof ss);
@@ -410,10 +468,109 @@ static void dns_send(fl_proxy *p, pclient *c, int slot) {
     c->dns_deadline = now_ms() + T_DNS_TRY;
 }
 
+/* ------------------------------------------------------------ UDP ASSOCIATE */
+
+static int udp_remember(pclient *c, int v6, uint32_t ip4, const uint8_t ip6[16], uint16_t port) {
+    for (int i = 0; i < c->udp_nsent; i++)
+        if (c->udp_sent[i].v6 == v6 && c->udp_sent[i].port == port &&
+            (v6 ? !memcmp(c->udp_sent[i].ip6, ip6, 16) : c->udp_sent[i].ip4 == ip4))
+            return i;
+    int i = c->udp_nsent < MAX_UDP_DST ? c->udp_nsent++ : MAX_UDP_DST - 1;
+    if (c->udp_sent[i].fd >= 0) { close(c->udp_sent[i].fd); c->udp_sent[i].fd = -1; }
+    c->udp_sent[i].v6 = v6;
+    c->udp_sent[i].ip4 = ip4;
+    if (ip6) memcpy(c->udp_sent[i].ip6, ip6, 16);
+    c->udp_sent[i].port = port;
+    return i;
+}
+
+static int udp_sent_match(const pclient *c, int v6, uint32_t ip4, const uint8_t ip6[16], uint16_t port) {
+    for (int i = 0; i < c->udp_nsent; i++)
+        if (c->udp_sent[i].v6 == v6 && c->udp_sent[i].port == port &&
+            (v6 ? !memcmp(c->udp_sent[i].ip6, ip6, 16) : c->udp_sent[i].ip4 == ip4))
+            return 1;
+    return 0;
+}
+
+/* wrap a reply datagram in a SOCKS5 UDP header and send it to the client */
+static void udp_to_client(pclient *c, int v6, uint32_t ip4, const uint8_t ip6[16], uint16_t port,
+                          const uint8_t *d, size_t n) {
+    if (!c->udp_client_set || c->udp_fd < 0) return;
+    size_t hl = v6 ? 22 : 10;
+    uint8_t *buf = malloc(hl + n);
+    if (!buf) return;
+    buf[0] = buf[1] = buf[2] = 0;
+    if (v6) {
+        buf[3] = 4;
+        memcpy(buf + 4, ip6, 16);
+        buf[20] = (uint8_t)(port >> 8); buf[21] = (uint8_t)port;
+    } else {
+        buf[3] = 1;
+        buf[4] = (uint8_t)(ip4 >> 24); buf[5] = (uint8_t)(ip4 >> 16);
+        buf[6] = (uint8_t)(ip4 >> 8); buf[7] = (uint8_t)ip4;
+        buf[8] = (uint8_t)(port >> 8); buf[9] = (uint8_t)port;
+    }
+    memcpy(buf + hl, d, n);
+    /* the relay socket is connect()ed to the locked client endpoint */
+    ssize_t w = send(c->udp_fd, buf, hl + n, MSG_NOSIGNAL | MSG_DONTWAIT);
+    (void)w;
+    free(buf);
+}
+
+/* relay one client datagram to its destination, tunnel or direct */
+static void udp_relay(fl_proxy *p, pclient *c, int slot, int v6, uint32_t ip4, const uint8_t ip6[16],
+                      uint16_t port, const uint8_t *d, size_t n) {
+    (void)udp_remember(c, v6, ip4, ip6, port);
+    if (!v6 && fl_proxy_route_tunnel(&p->cfg, ip4)) {
+        fl_ns_udp_send(p->ns, (uint16_t)(UDP_PORT_BASE + slot), ip4, port, d, n);
+        return;
+    }
+    if (v6 && p->cfg.has_tun_ip6 && fl_proxy_route_tunnel6(&p->cfg, ip6)) {
+        fl_ns_udp_send6(p->ns, (uint16_t)(UDP_PORT_BASE + slot), ip6, port, d, n);
+        return;
+    }
+    if (v6 && (p->cfg.full || !p->cfg.direct || route6_explicit(&p->cfg, ip6))) return;   /* no v6 tunnel */
+    if (!p->cfg.direct && !v6) return;   /* unreachable: route_tunnel covers it */
+    /* one connected socket per direct destination: replies can then only
+     * come from that destination */
+    int idx = udp_remember(c, v6, ip4, ip6, port);
+    if (c->udp_sent[idx].fd < 0) {
+        int fd = socket(v6 ? AF_INET6 : AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+        if (fd < 0) return;
+        struct sockaddr_storage ss;
+        memset(&ss, 0, sizeof ss);
+        socklen_t sl;
+        if (v6) {
+            struct sockaddr_in6 *a = (struct sockaddr_in6 *)&ss;
+            a->sin6_family = AF_INET6;
+            memcpy(&a->sin6_addr, ip6, 16);
+            a->sin6_port = htons(port);
+            sl = sizeof *a;
+        } else {
+            struct sockaddr_in *a = (struct sockaddr_in *)&ss;
+            a->sin_family = AF_INET;
+            a->sin_addr.s_addr = htonl(ip4);
+            a->sin_port = htons(port);
+            sl = sizeof *a;
+        }
+        if (connect(fd, (struct sockaddr *)&ss, sl)) { close(fd); return; }
+        set_nonblock(fd);
+        c->udp_sent[idx].fd = fd;
+    }
+    ssize_t w = send(c->udp_sent[idx].fd, d, n, MSG_NOSIGNAL | MSG_DONTWAIT);
+    (void)w;
+}
+
 static void on_udp(void *user, uint16_t lport, uint32_t src, uint16_t sport, const uint8_t *d, size_t n) {
-    (void)src;
-    (void)sport;
     fl_proxy *p = user;
+    if (lport >= UDP_PORT_BASE && lport < UDP_PORT_BASE + MAX_CLIENTS) {
+        pclient *c = &p->cl[lport - UDP_PORT_BASE];
+        if (c->state == C_UDP_ASSOC && udp_sent_match(c, 0, src, NULL, sport)) {
+            c->deadline = now_ms() + T_UDP_IDLE;
+            udp_to_client(c, 0, src, NULL, sport, d, n);
+        }
+        return;
+    }
     if (lport < DNS_PORT_BASE || lport >= DNS_PORT_BASE + MAX_CLIENTS) return;
     int slot = lport - DNS_PORT_BASE;
     pclient *c = &p->cl[slot];
@@ -428,6 +585,16 @@ static void on_udp(void *user, uint16_t lport, uint32_t src, uint16_t sport, con
         /* NXDOMAIN / no A from VPN DNS: try the system resolver */
         c->dns_server = p->cfg.vpn_dns.n;
         dns_send(p, c, slot);
+    }
+}
+
+static void on_udp6(void *user, uint16_t lport, const uint8_t src[16], uint16_t sport, const uint8_t *d, size_t n) {
+    fl_proxy *p = user;
+    if (lport < UDP_PORT_BASE || lport >= UDP_PORT_BASE + MAX_CLIENTS) return;
+    pclient *c = &p->cl[lport - UDP_PORT_BASE];
+    if (c->state == C_UDP_ASSOC && udp_sent_match(c, 1, 0, src, sport)) {
+        c->deadline = now_ms() + T_UDP_IDLE;
+        udp_to_client(c, 1, 0, src, sport, d, n);
     }
 }
 
@@ -491,7 +658,7 @@ static int socks_step(fl_proxy *p, pclient *c, int slot) {
         return -1;
     }
     if (c->headlen < need) return 0;
-    if (cmd != 1) {
+    if (cmd != 1 && cmd != 3) {
         uint8_t r[10]; size_t n;
         socks_reply(c, 7, 0, 0, r, &n);
         client_fail(p, c, r, n);
@@ -513,6 +680,46 @@ static int socks_step(fl_proxy *p, pclient *c, int slot) {
     c->port = (uint16_t)(c->head[need - 2] << 8 | c->head[need - 1]);
     consume_head(c, need);
     c->kind = K_SOCKS;
+    if (cmd == 3) {
+        /* UDP ASSOCIATE: remember the expected client source (often
+         * 0.0.0.0:0 = "learn it from the first datagram"), bind a relay
+         * socket on the address the client connected to, and reply. */
+        c->udp_expect_v6 = c->v6;
+        c->udp_expect_ip = c->ip4;
+        memcpy(c->udp_expect_ip6, c->ip6.s6_addr, 16);
+        c->udp_expect_port = c->port;
+        c->host[0] = 0;
+        c->headlen = 0;
+        struct sockaddr_storage la;
+        socklen_t ll = sizeof la;
+        if (getsockname(c->fd, (struct sockaddr *)&la, &ll)) { client_fail(p, c, NULL, 0); return -1; }
+        c->udp_fd = socket(la.ss_family, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+        if (c->udp_fd < 0) { client_fail(p, c, NULL, 0); return -1; }
+        if (la.ss_family == AF_INET6) {
+            int off = 0;
+            setsockopt(c->udp_fd, IPPROTO_IPV6, IPV6_V6ONLY, &off, sizeof off);
+            ((struct sockaddr_in6 *)&la)->sin6_port = 0;
+        } else {
+            ((struct sockaddr_in *)&la)->sin_port = 0;
+        }
+        if (bind(c->udp_fd, (struct sockaddr *)&la, ll)) { client_fail(p, c, NULL, 0); return -1; }
+        set_nonblock(c->udp_fd);
+        ll = sizeof la;
+        getsockname(c->udp_fd, (struct sockaddr *)&la, &ll);
+        uint8_t r[22];
+        size_t rn;
+        if (la.ss_family == AF_INET6) {
+            struct sockaddr_in6 *a = (struct sockaddr_in6 *)&la;
+            socks_reply6(0, a->sin6_addr.s6_addr, ntohs(a->sin6_port), r, &rn);
+        } else {
+            struct sockaddr_in *a = (struct sockaddr_in *)&la;
+            socks_reply(c, 0, ntohl(a->sin_addr.s_addr), ntohs(a->sin_port), r, &rn);
+        }
+        if (send(c->fd, r, rn, MSG_NOSIGNAL) != (ssize_t)rn) { client_close(p, c); return -1; }
+        c->state = C_UDP_ASSOC;
+        c->deadline = now_ms() + T_UDP_IDLE;
+        return 1;
+    }
     /* bytes the client pipelined after the request go upstream */
     if (c->headlen) {
         memcpy(c->up, c->head, c->headlen);
@@ -635,6 +842,152 @@ static int http_step(fl_proxy *p, pclient *c, int slot) {
 
 /* ------------------------------------------------------------ per-client pump */
 
+
+/* source address of a UDP datagram vs the associated client */
+static int udp_source_ok(fl_proxy *p, pclient *c, const struct sockaddr_storage *from) {
+    (void)p;
+    uint32_t ip4 = 0;
+    uint8_t ip6[16] = {0};
+    int v6 = 0;
+    uint16_t port = 0;
+    if (from->ss_family == AF_INET) {
+        const struct sockaddr_in *a = (const struct sockaddr_in *)from;
+        ip4 = ntohl(a->sin_addr.s_addr);
+        port = ntohs(a->sin_port);
+    } else if (from->ss_family == AF_INET6) {
+        const struct sockaddr_in6 *a = (const struct sockaddr_in6 *)from;
+        memcpy(ip6, a->sin6_addr.s6_addr, 16);
+        port = ntohs(a->sin6_port);
+        v6 = 1;
+        /* normalize v4-mapped */
+        static const uint8_t mapped[12] = {0,0,0,0,0,0,0,0,0,0,0xff,0xff};
+        if (!memcmp(ip6, mapped, 12)) {
+            ip4 = (uint32_t)ip6[12] << 24 | (uint32_t)ip6[13] << 16 | (uint32_t)ip6[14] << 8 | ip6[15];
+            v6 = 0;
+        }
+    } else return 0;
+    /* must come from the TCP peer's address */
+    if (c->peer.ss_family == AF_INET) {
+        uint32_t peer_ip = ntohl(((struct sockaddr_in *)&c->peer)->sin_addr.s_addr);
+        if (v6 || ip4 != peer_ip) return 0;
+    } else if (c->peer.ss_family == AF_INET6) {
+        const uint8_t *peer_ip6 = ((struct sockaddr_in6 *)&c->peer)->sin6_addr.s6_addr;
+        static const uint8_t mapped[12] = {0,0,0,0,0,0,0,0,0,0,0xff,0xff};
+        if (!memcmp(peer_ip6, mapped, 12)) {
+            uint32_t pip = (uint32_t)peer_ip6[12] << 24 | (uint32_t)peer_ip6[13] << 16 |
+                           (uint32_t)peer_ip6[14] << 8 | peer_ip6[15];
+            if (v6 || ip4 != pip) return 0;
+        } else if (!v6 || memcmp(ip6, peer_ip6, 16)) return 0;
+    }
+    /* and match the ASSOCIATE request's expected source when given */
+    if (c->udp_expect_port && port != c->udp_expect_port) return 0;
+    if (c->udp_expect_v6) {
+        static const uint8_t zero[16] = {0};
+        if (memcmp(c->udp_expect_ip6, zero, 16) && (!v6 || memcmp(ip6, c->udp_expect_ip6, 16))) return 0;
+    } else if (c->udp_expect_ip && (v6 || ip4 != c->udp_expect_ip)) return 0;
+    /* once locked, only that exact endpoint */
+    if (c->udp_client_set) {
+        if (from->ss_family != c->udp_client.ss_family) return 0;
+        if (from->ss_family == AF_INET) {
+            const struct sockaddr_in *a = (const struct sockaddr_in *)from;
+            const struct sockaddr_in *b = (const struct sockaddr_in *)&c->udp_client;
+            if (a->sin_addr.s_addr != b->sin_addr.s_addr || a->sin_port != b->sin_port) return 0;
+        } else {
+            const struct sockaddr_in6 *a = (const struct sockaddr_in6 *)from;
+            const struct sockaddr_in6 *b = (const struct sockaddr_in6 *)&c->udp_client;
+            if (memcmp(&a->sin6_addr, &b->sin6_addr, 16) || a->sin6_port != b->sin6_port) return 0;
+        }
+    }
+    return 1;
+}
+
+static void pump_udp_assoc(fl_proxy *p, pclient *c, int slot) {
+    long long now = now_ms();
+    /* control connection closed -> association ends */
+    uint8_t b;
+    ssize_t r = recv(c->fd, &b, 1, MSG_DONTWAIT);
+    if (r == 0 || (r < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) {
+        client_close(p, c);
+        return;
+    }
+    if (now > c->deadline) { client_close(p, c); return; }
+    /* client datagrams */
+    for (int k = 0; k < 32; k++) {
+        struct sockaddr_storage from;
+        socklen_t fl = sizeof from;
+        ssize_t n = recvfrom(c->udp_fd, p->udp_buf, sizeof p->udp_buf, MSG_DONTWAIT,
+                             (struct sockaddr *)&from, &fl);
+        if (!udp_source_ok(p, c, &from)) continue;
+        if (!c->udp_client_set) {
+            c->udp_client = from;
+            c->udp_client_set = 1;
+            socklen_t sl = from.ss_family == AF_INET6 ? (socklen_t)sizeof(struct sockaddr_in6)
+                                                      : (socklen_t)sizeof(struct sockaddr_in);
+            connect(c->udp_fd, (struct sockaddr *)&from, sl);   /* kernel filters other sources */
+        }
+        c->deadline = now + T_UDP_IDLE;
+        if (n < 4 || p->udp_buf[0] || p->udp_buf[1] || p->udp_buf[2]) continue;   /* RSV / FRAG */
+        uint8_t atyp = p->udp_buf[3];
+        size_t hl;
+        int v6 = 0;
+        uint32_t ip4 = 0;
+        uint8_t ip6[16] = {0};
+        char host[256] = "";
+        if (atyp == 1) {
+            hl = 10;
+            if ((size_t)n < hl) continue;
+            ip4 = (uint32_t)p->udp_buf[4] << 24 | (uint32_t)p->udp_buf[5] << 16 |
+                  (uint32_t)p->udp_buf[6] << 8 | p->udp_buf[7];
+        } else if (atyp == 4) {
+            hl = 22;
+            if ((size_t)n < hl) continue;
+            v6 = 1;
+            memcpy(ip6, p->udp_buf + 4, 16);
+        } else if (atyp == 3) {
+            if (n < 5) continue;
+            size_t l = p->udp_buf[4];
+            hl = 4 + 1 + l + 2;
+            if (!l || l >= sizeof host || (size_t)n < hl) continue;
+            memcpy(host, p->udp_buf + 5, l);
+            host[l] = 0;
+            struct in_addr a4;
+            struct in6_addr a6;
+            if (inet_pton(AF_INET, host, &a4) == 1) { ip4 = ntohl(a4.s_addr); host[0] = 0; }
+            else if (inet_pton(AF_INET6, host, &a6) == 1) { v6 = 1; memcpy(ip6, a6.s6_addr, 16); host[0] = 0; }
+        } else continue;
+        uint16_t dport = (uint16_t)(p->udp_buf[hl - 2] << 8 | p->udp_buf[hl - 1]);
+        const uint8_t *payload = p->udp_buf + hl;
+        size_t plen = (size_t)n - hl;
+        if (host[0]) {
+            /* resolve the domain on a helper thread; one pending datagram */
+            if (c->udp_pend_resolving) continue;
+            free(c->udp_pend);
+            c->udp_pend = malloc(plen ? plen : 1);
+            if (!c->udp_pend) continue;
+            memcpy(c->udp_pend, payload, plen);
+            c->udp_pend_len = plen;
+            c->udp_pend_port = dport;
+            fl_strlcpy(c->host, host, sizeof c->host);
+            c->udp_pend_resolving = 1;
+            if (resolve_async(p, slot)) { c->udp_pend_resolving = 0; free(c->udp_pend); c->udp_pend = NULL; }
+            continue;
+        }
+        udp_relay(p, c, slot, v6, ip4, ip6, dport, payload, plen);
+    }
+    /* direct-egress replies (connected sockets: source is the destination) */
+    for (int i = 0; i < c->udp_nsent; i++) {
+        int fd = c->udp_sent[i].fd;
+        if (fd < 0) continue;
+        for (int k = 0; k < 32; k++) {
+            ssize_t n = recv(fd, p->udp_buf, sizeof p->udp_buf, MSG_DONTWAIT);
+            if (n < 0) break;
+            c->deadline = now + T_UDP_IDLE;
+            udp_to_client(c, c->udp_sent[i].v6, c->udp_sent[i].ip4, c->udp_sent[i].ip6,
+                          c->udp_sent[i].port, p->udp_buf, (size_t)n);
+        }
+    }
+}
+
 static void pump(fl_proxy *p, pclient *c, int slot) {
     long long now = now_ms();
     if (c->state == C_HELLO || c->state == C_SOCKS_REQ || c->state == C_HTTP_HEAD) {
@@ -656,6 +1009,7 @@ static void pump(fl_proxy *p, pclient *c, int slot) {
         if (c->state != C_FREE && now > c->deadline && c->state <= C_HTTP_HEAD) { client_close(p, c); return; }
         return;
     }
+    if (c->state == C_UDP_ASSOC) { pump_udp_assoc(p, c, slot); return; }
     if (c->state == C_RESOLVING) {
         if (c->dns_deadline && now >= c->dns_deadline) {
             c->dns_server++;
@@ -771,7 +1125,10 @@ static void accept_clients(fl_proxy *p) {
         int one = 1;
         setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
         c->fd = fd;
-        c->rfd = -1;
+        c->rfd = c->udp_fd = -1;
+        for (int i = 0; i < MAX_UDP_DST; i++) c->udp_sent[i].fd = -1;
+        socklen_t pl = sizeof c->peer;
+        getpeername(fd, (struct sockaddr *)&c->peer, &pl);
         c->state = C_HELLO;
         c->gen = ++p->gen_counter;
         c->deadline = now_ms() + T_HANDSHAKE;
@@ -784,6 +1141,15 @@ static void read_resolver(fl_proxy *p) {
     while (recv(p->rc->fd[0], &m, sizeof m, MSG_DONTWAIT) == (ssize_t)sizeof m) {
         if (m.slot < 0 || m.slot >= MAX_CLIENTS) continue;
         pclient *c = &p->cl[m.slot];
+        if (c->state == C_UDP_ASSOC && c->gen == m.gen && c->udp_pend_resolving) {
+            c->udp_pend_resolving = 0;
+            if (m.ok && c->udp_pend)
+                udp_relay(p, c, m.slot, m.v6, m.ip4, m.ip6.s6_addr, c->udp_pend_port,
+                          c->udp_pend, c->udp_pend_len);
+            free(c->udp_pend);
+            c->udp_pend = NULL;
+            continue;
+        }
         if (c->state != C_RESOLVING || c->gen != m.gen) continue;
         if (!m.ok) { fail_reply(p, c, EHOSTUNREACH); continue; }
         c->v6 = m.v6;
@@ -795,7 +1161,7 @@ static void read_resolver(fl_proxy *p) {
 
 static void *proxy_main(void *arg) {
     fl_proxy *p = arg;
-    struct pollfd *pf = calloc(4 + 2 * MAX_CLIENTS, sizeof *pf);
+    struct pollfd *pf = calloc(4 + (3 + MAX_UDP_DST) * MAX_CLIENTS, sizeof *pf);
     if (!pf) return NULL;
     while (!p->stop) {
         int n = 0;
@@ -817,6 +1183,12 @@ static void *proxy_main(void *arg) {
                 if (c->state == C_CONNECTING || c->uplen) rev |= POLLOUT;
                 if (c->state == C_RELAY && !c->remote_eof && c->downlen < BUF_CAP) rev |= POLLIN;
                 if (rev) pf[n++] = (struct pollfd){ c->rfd, rev, 0 };
+            }
+            if (c->state == C_UDP_ASSOC) {
+                if (c->udp_fd >= 0) pf[n++] = (struct pollfd){ c->udp_fd, POLLIN, 0 };
+                for (int k = 0; k < c->udp_nsent; k++)
+                    if (c->udp_sent[k].fd >= 0) pf[n++] = (struct pollfd){ c->udp_sent[k].fd, POLLIN, 0 };
+                pf[n++] = (struct pollfd){ c->fd, POLLIN, 0 };   /* control close */
             }
             if (c->deadline && c->deadline < next) next = c->deadline;
             if (c->dns_deadline && c->dns_deadline < next) next = c->dns_deadline;
@@ -864,14 +1236,19 @@ fl_proxy *fl_proxy_start(const fl_proxy_cfg *cfg, int pkt_fd, char *err, size_t 
     p->pkt_fd = pkt_fd;
     p->cfg = *cfg;
     strlist_copy(&p->cfg.routes4, &cfg->routes4);
+    strlist_copy(&p->cfg.routes6, &cfg->routes6);
     strlist_copy(&p->cfg.vpn_dns, &cfg->vpn_dns);
+    strlist_copy(&p->cfg.vpn_dns6, &cfg->vpn_dns6);
     strlist_copy(&p->cfg.split_domains, &cfg->split_domains);
     p->cfg.listen_ip = NULL;
     pthread_mutex_init(&p->mu, NULL);
     p->cl = calloc(MAX_CLIENTS, sizeof *p->cl);
     p->rc = calloc(1, sizeof *p->rc);
     if (!p->cl || !p->rc) { snprintf(err, errcap, "out of memory"); goto fail; }
-    for (int i = 0; i < MAX_CLIENTS; i++) p->cl[i].fd = p->cl[i].rfd = -1;
+    for (int i = 0; i < MAX_CLIENTS; i++) {
+        p->cl[i].fd = p->cl[i].rfd = p->cl[i].udp_fd = -1;
+        for (int k = 0; k < MAX_UDP_DST; k++) p->cl[i].udp_sent[k].fd = -1;
+    }
     pthread_mutex_init(&p->rc->mu, NULL);
     p->rc->refs = 1;
     if (socketpair(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0, p->rc->fd)) {
@@ -919,7 +1296,9 @@ fl_proxy *fl_proxy_start(const fl_proxy_cfg *cfg, int pkt_fd, char *err, size_t 
 
     p->ns = fl_ns_new(cfg->tun_ip, cfg->mtu > 0 ? cfg->mtu : 1400, ns_out, p);
     if (!p->ns) { snprintf(err, errcap, "out of memory"); goto fail; }
+    if (cfg->has_tun_ip6) fl_ns_set_ipv6(p->ns, cfg->tun_ip6);
     fl_ns_set_udp_handler(p->ns, on_udp, p);
+    fl_ns_set_udp6_handler(p->ns, on_udp6, p);
     if (pthread_create(&p->thread, NULL, proxy_main, p)) {
         snprintf(err, errcap, "cannot start the proxy thread");
         goto fail;

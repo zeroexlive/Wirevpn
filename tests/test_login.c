@@ -14,6 +14,8 @@
 #include <unistd.h>
 
 static long long fixed_clock(void *u) { (void)u; return 1700000000LL; }
+static long long test_now;
+static long long mutable_clock(void *u) { (void)u; return test_now; }
 
 #define MATCH_OK "{\"code\":0,\"data\":{\"name\":\"Acme\",\"domain\":\"https://vpn.acme.test\"}}"
 #define SETTING "{\"code\":0,\"data\":{\"login_orders\":[\"feilian\",\"ldap\",\"radius\",\"lark\"]," \
@@ -54,6 +56,19 @@ static cJSON *last_body(env *e) {
     return q && q->body ? cJSON_Parse(q->body) : NULL;
 }
 
+/* last recorded request whose URL contains path (post-login follow-up
+ * calls make fixed offsets from the end brittle) */
+static const mock_req *req_for(env *e, const char *path) {
+    for (int i = e->m.nreqs - 1; i >= 0; i--)
+        if (e->m.reqs[i].url && strstr(e->m.reqs[i].url, path)) return &e->m.reqs[i];
+    return NULL;
+}
+
+static cJSON *body_for(env *e, const char *path) {
+    const mock_req *q = req_for(e, path);
+    return q && q->body ? cJSON_Parse(q->body) : NULL;
+}
+
 void suite_login(void) {
     env e;
 
@@ -69,6 +84,8 @@ void suite_login(void) {
     CHECK(e.l.method_enabled[FL_METHOD_RADIUS]);
     CHECK(e.l.method_enabled[FL_METHOD_SSO]);
     CHECK(e.l.method_enabled[FL_METHOD_QR]);
+    CHECK_INT(e.l.sso_alias_count, 1);
+    CHECK_STR(e.l.sso_aliases[0], "lark");
     CHECK_INT(e.l.otp_times, 3);
     CHECK_STR(e.l.login_name, "Acme ID");
     CHECK_INT(e.l.account_type_count, 2);
@@ -127,8 +144,7 @@ void suite_login(void) {
     mock_add(&e.m, "/api/v1/login/mfa/verify", 200, DONE, NULL);
     mock_add(&e.m, "/api/v1/config/client", 200, CFG_CLIENT, NULL);
     fl_login_mfa_verify(&e.l, "password", "Abc123456");
-    const mock_req *verify = &e.m.reqs[e.m.nreqs - 2];
-    b = cJSON_Parse(verify->body);
+    b = body_for(&e, "/api/v1/login/mfa/verify");
     CHECK_STR(fl_json_str(b, "password"), "4d02294fe25bcb2432d7fb666ad46b00");
     CHECK_STR(fl_json_str(b, "code"), "");
     cJSON_Delete(b);
@@ -152,7 +168,7 @@ void suite_login(void) {
     mock_add(&e.m, "/api/v1/login/select", 200, DONE, NULL);
     mock_add(&e.m, "/api/v1/config/client", 200, CFG_CLIENT, NULL);
     CHECK_INT(fl_login_select_user(&e.l, 1), FL_OK);
-    b = cJSON_Parse(e.m.reqs[e.m.nreqs - 2].body);
+    b = body_for(&e, "/api/v1/login/select");
     CHECK_STR(fl_json_str(b, "select_uid"), "42");
     cJSON_Delete(b);
     CHECK_INT(e.l.step, FL_STEP_DONE);
@@ -168,7 +184,7 @@ void suite_login(void) {
     mock_add(&e.m, "/api/v1/login/radius/challenge", 200, DONE, NULL);
     mock_add(&e.m, "/api/v1/config/client", 200, CFG_CLIENT, NULL);
     CHECK_INT(fl_login_radius_answer(&e.l, "778899"), FL_OK);
-    b = cJSON_Parse(e.m.reqs[e.m.nreqs - 2].body);
+    b = body_for(&e, "/api/v1/login/radius/challenge");
     CHECK_STR(fl_json_str(b, "username"), "bob");
     CHECK_STR(fl_json_str(b, "login_scene"), "feilian");
     cJSON_Delete(b);
@@ -197,7 +213,7 @@ void suite_login(void) {
     mock_add(&e.m, "/api/v1/login/skip", 200, DONE, NULL);
     mock_add(&e.m, "/api/v1/config/client", 200, CFG_CLIENT, NULL);
     CHECK_INT(fl_login_skip_change_password(&e.l), FL_OK);
-    CHECK_STR(e.m.reqs[e.m.nreqs - 2].body, "{\"action\":\"ChangeInitPassword\"}");
+    CHECK_STR(req_for(&e, "/api/v1/login/skip")->body, "{\"action\":\"ChangeInitPassword\"}");
     CHECK_INT(e.l.step, FL_STEP_DONE);
     /* ForgetPassword is never skippable */
     cJSON *fp = cJSON_Parse("{\"action\":\"ForgetPassword\",\"can_skip\":true}");
@@ -221,7 +237,7 @@ void suite_login(void) {
     mock_add(&e.m, "/api/v1/login/verify", 200, DONE, NULL);
     mock_add(&e.m, "/api/v1/config/client", 200, CFG_CLIENT, NULL);
     CHECK_INT(fl_login_code_verify(&e.l, "424242"), FL_OK);
-    b = cJSON_Parse(e.m.reqs[e.m.nreqs - 2].body);
+    b = body_for(&e, "/api/v1/login/verify");
     CHECK_STR(fl_json_str(b, "code"), "424242");
     CHECK_STR(fl_json_str(b, "account"), "13800000000");
     cJSON_Delete(b);
@@ -231,14 +247,14 @@ void suite_login(void) {
     mock_add(&e.m, "/api/v1/login/verify", 200, NEXT("{\"action\":\"main\"}"), NULL);
     mock_add(&e.m, "/api/v1/config/client", 200, CFG_CLIENT, NULL);
     CHECK_INT(fl_login_totp(&e.l, "userid", "dave", "123456"), FL_OK);
-    b = cJSON_Parse(e.m.reqs[e.m.nreqs - 2].body);
+    b = body_for(&e, "/api/v1/login/verify");
     CHECK_STR(fl_json_str(b, "login_type"), "otp");
     cJSON_Delete(b);
     /* F3: next.action "main" = signed in (user's reference client) */
     CHECK_INT(e.l.step, FL_STEP_DONE);
     teardown(&e);
 
-    /* --- errors and hooks */
+    /* --- errors */
     setup(&e);
     company(&e);
     mock_add(&e.m, "/api/v1/login", 200, "{\"code\":20001,\"message\":\"bad password\"}", NULL);
@@ -252,8 +268,6 @@ void suite_login(void) {
     mock_add(&e.m, "/api/v1/login", 200, NEXT("{\"action\":\"quick\"}"), NULL);
     CHECK_INT(fl_login_password(&e.l, FL_METHOD_PASSWORD, "userid", "x", "y"), FL_ERR_STATE);
     CHECK_INT(e.l.step, FL_STEP_ERROR);
-    CHECK_INT(fl_login_qr_start(&e.l), FL_ERR_STATE);
-    CHECK_INT(fl_login_sso_start(&e.l, "lark"), FL_ERR_STATE);
     teardown(&e);
 
     /* --- company not found stays on the company screen; settings failure still offers password */
@@ -346,6 +360,177 @@ void suite_login(void) {
     teardown(&e);
     unlink(path);
     rmdir(dir);
+
+    /* --- QR login: start -> ensure -> alert refreshes -> age refresh -> success */
+    setup(&e);
+    test_now = 1700000000LL;
+    e.c.clock = mutable_clock;
+    company(&e);
+    mock_add(&e.m, "/api/login/token", 200,
+             "{\"code\":0,\"data\":{\"token\":\"tok1\",\"scan_code_login_url\":\"https://vpn.acme.test/scan\"}}",
+             NULL);
+    CHECK_INT(fl_login_qr_start(&e.l), FL_OK);
+    CHECK_INT(e.l.step, FL_STEP_QR);
+    CHECK(e.l.poll_active);
+    CHECK_STR(e.l.qr_token, "tok1");
+    CHECK_STR(e.l.qr_url, "https://vpn.acme.test/scan?token=tok1");
+    mock_add(&e.m, "/api/login/token/check", 200, "{\"code\":0,\"data\":{\"result\":\"ensure\"}}", NULL);
+    CHECK_INT(fl_login_qr_poll(&e.l), FL_OK);
+    CHECK_INT(e.l.step, FL_STEP_QR);
+    CHECK(strstr(e.l.message, "confirm") != NULL);
+    CHECK(strstr(req_for(&e, "/api/login/token/check")->url, "token=tok1") != NULL);
+    CHECK(strstr(req_for(&e, "/api/login/token/check")->url, "login_scene=feilian") != NULL);
+    /* alert: expired/rejected -> a fresh token is fetched */
+    mock_add(&e.m, "/api/login/token/check", 200,
+             "{\"code\":0,\"data\":{\"result\":\"alert\",\"message\":\"code expired\"}}", NULL);
+    mock_add(&e.m, "/api/login/token", 200,
+             "{\"code\":0,\"data\":{\"token\":\"tok2\",\"scan_code_login_url\":\"https://vpn.acme.test/scan\"}}",
+             NULL);
+    CHECK_INT(fl_login_qr_poll(&e.l), FL_OK);
+    CHECK_INT(e.l.step, FL_STEP_QR);
+    CHECK_STR(e.l.qr_token, "tok2");
+    CHECK(strstr(e.l.qr_url, "token=tok2") != NULL);
+    CHECK(strstr(e.l.message, "code expired") != NULL);
+    /* token older than 60 s: poll refreshes instead of checking */
+    test_now += 61;
+    mock_add(&e.m, "/api/login/token", 200,
+             "{\"code\":0,\"data\":{\"token\":\"tok3\",\"scan_code_login_url\":\"https://vpn.acme.test/scan?x=1\"}}",
+             NULL);
+    CHECK_INT(fl_login_qr_poll(&e.l), FL_OK);
+    CHECK_STR(e.l.qr_token, "tok3");
+    CHECK_STR(e.l.qr_url, "https://vpn.acme.test/scan?x=1&token=tok3");
+    mock_add(&e.m, "/api/login/token/check", 200, "{\"code\":0,\"data\":{\"result\":\"success\"}}",
+             "vpn-token=jwtQR; Path=/");
+    mock_add(&e.m, "/api/v1/config/client", 200, CFG_CLIENT, NULL);
+    CHECK_INT(fl_login_qr_poll(&e.l), FL_OK);
+    CHECK_INT(e.l.step, FL_STEP_DONE);
+    CHECK_INT(e.cfg.logged_in, 1);
+    CHECK(!e.l.poll_active);
+    CHECK(e.l.qr_token == NULL);
+    CHECK_INT(mock_pending(&e.m), 0);
+    teardown(&e);
+
+    /* --- SSO login: PKCE link -> pending poll -> success */
+    setup(&e);
+    company(&e);
+    mock_add(&e.m, "/api/tpslogin/link", 200,
+             "{\"code\":0,\"data\":{\"login_url\":\"https://idp.example/auth?x=1\","
+             "\"token\":\"poll1\",\"alias_key\":\"lark\"}}", NULL);
+    CHECK_INT(fl_login_sso_start(&e.l, "lark"), FL_OK);
+    CHECK_INT(e.l.step, FL_STEP_SSO);
+    CHECK(e.l.poll_active);
+    CHECK_STR(e.l.sso_url, "https://idp.example/auth?x=1");
+    CHECK_STR(e.l.sso_alias, "lark");
+    CHECK(e.c.pkce_verifier != NULL);
+    const mock_req *linkq = req_for(&e, "/api/tpslogin/link");
+    CHECK(strstr(linkq->url, "alias_key=lark") != NULL);
+    CHECK(strstr(linkq->url, "code_challenge_method=S256") != NULL);
+    char *want_ch = fl_pkce_challenge(e.c.pkce_verifier);
+    CHECK(want_ch && strstr(linkq->url, want_ch) != NULL);
+    free(want_ch);
+    mock_add(&e.m, "/api/tpslogin/token/check", 200, "{\"code\":0,\"data\":{\"result\":\"pending\"}}", NULL);
+    CHECK_INT(fl_login_sso_poll(&e.l), FL_OK);
+    CHECK_INT(e.l.step, FL_STEP_SSO);
+    b = body_for(&e, "/api/tpslogin/token/check");
+    CHECK_STR(fl_json_str(b, "token"), "poll1");
+    cJSON_Delete(b);
+    mock_add(&e.m, "/api/tpslogin/token/check", 200,
+             "{\"code\":0,\"data\":{\"result\":\"success\",\"next\":{\"action\":\"main\"}}}", NULL);
+    mock_add(&e.m, "/api/v1/config/client", 200, CFG_CLIENT, NULL);
+    CHECK_INT(fl_login_sso_poll(&e.l), FL_OK);
+    CHECK_INT(e.l.step, FL_STEP_DONE);
+    CHECK_INT(e.cfg.logged_in, 1);
+    CHECK(!e.l.poll_active);
+    CHECK(e.c.pkce_verifier == NULL);   /* verifier wiped after use */
+    CHECK_INT(mock_pending(&e.m), 0);
+    teardown(&e);
+
+    /* --- SSO callback URL completion */
+    setup(&e);
+    company(&e);
+    mock_add(&e.m, "/api/tpslogin/link", 200,
+             "{\"code\":0,\"data\":{\"login_url\":\"https://idp.example/auth\",\"token\":\"poll2\"}}", NULL);
+    CHECK_INT(fl_login_sso_start(&e.l, NULL), FL_OK);   /* first known alias */
+    CHECK_STR(e.l.sso_alias, "lark");
+    mock_add(&e.m, "/api/tpslogin/device/callback", 200, DONE, NULL);
+    mock_add(&e.m, "/api/v1/config/client", 200, CFG_CLIENT, NULL);
+    CHECK_INT(fl_login_sso_callback_url(&e.l,
+                                        "corplink://login/callback?code=abc%20123&state=s1&alias_key=lark"),
+              FL_OK);
+    CHECK_INT(e.l.step, FL_STEP_DONE);
+    b = body_for(&e, "/api/tpslogin/device/callback");
+    CHECK_STR(fl_json_str(b, "code"), "abc 123");
+    CHECK_STR(fl_json_str(b, "state"), "s1");
+    CHECK_STR(fl_json_str(b, "alias_key"), "lark");
+    CHECK(fl_json_str(b, "code_verifier") && strlen(fl_json_str(b, "code_verifier")) == 43);
+    cJSON_Delete(b);
+    teardown(&e);
+
+    /* --- EULA: unsigned agreements are signed, signed ones skipped */
+    setup(&e);
+    company(&e);
+    mock_add(&e.m, "/api/v1/login", 200, DONE, NULL);
+    mock_add(&e.m, "/api/v1/config/client", 200, CFG_CLIENT, NULL);
+    CHECK_INT(fl_login_password(&e.l, FL_METHOD_PASSWORD, "email", "alice@acme.test", "x"), FL_OK);
+    CHECK_INT(e.l.step, FL_STEP_DONE);
+    mock_add(&e.m, "/api/v1/config/agreement", 200, "{\"code\":0,\"data\":{\"enable\":true}}", NULL);
+    mock_add(&e.m, "/api/v2/agreement/signlist", 200,
+             "{\"code\":0,\"data\":[{\"id\":7,\"signed\":false},{\"id\":8,\"signed\":true},"
+             "{\"agreement_id\":\"a9\"}]}", NULL);
+    mock_add(&e.m, "/api/v2/agreement/sign", 200, "{\"code\":0}", NULL);
+    CHECK_INT(fl_login_eula_check(&e.l), FL_OK);
+    CHECK_INT(e.l.eula_checked, 1);
+    CHECK_INT(e.l.eula_unsigned, 2);
+    CHECK_INT(e.l.eula_signed, 2);
+    CHECK_INT(e.l.step, FL_STEP_DONE);
+    CHECK_INT(e.cfg.logged_in, 1);
+    b = body_for(&e, "/api/v2/agreement/sign");
+    const cJSON *ids = cJSON_GetObjectItemCaseSensitive(b, "agreement_ids");
+    CHECK_INT(cJSON_GetArraySize(ids), 2);
+    CHECK_INT(cJSON_GetArrayItem(ids, 0)->valueint, 7);
+    CHECK_STR(cJSON_GetArrayItem(ids, 1)->valuestring, "a9");
+    cJSON_Delete(b);
+    CHECK_INT(mock_pending(&e.m), 0);
+    teardown(&e);
+
+    /* --- EULA: nothing unsigned -> no sign call */
+    setup(&e);
+    company(&e);
+    e.cfg.logged_in = 1;
+    e.l.step = FL_STEP_DONE;
+    mock_add(&e.m, "/api/v1/config/agreement", 200, "{\"code\":0,\"data\":{\"enable\":true}}", NULL);
+    mock_add(&e.m, "/api/v2/agreement/signlist", 200, "{\"code\":0,\"data\":[]}", NULL);
+    int nreq_before = e.m.nreqs;
+    CHECK_INT(fl_login_eula_check(&e.l), FL_OK);
+    CHECK_INT(e.l.eula_unsigned, 0);
+    CHECK_INT(e.l.eula_signed, 0);
+    CHECK_INT(e.m.nreqs, nreq_before + 2);   /* config + signlist, no sign */
+    teardown(&e);
+
+    /* --- EULA: endpoint errors never block or undo the login */
+    setup(&e);
+    company(&e);
+    e.cfg.logged_in = 1;
+    e.l.step = FL_STEP_DONE;
+    mock_add(&e.m, "/api/v1/config/agreement", 500, "oops", NULL);
+    mock_add(&e.m, "/api/v2/agreement/signlist", 200, "{\"code\":101,\"message\":\"kicked\"}", NULL);
+    CHECK_INT(fl_login_eula_check(&e.l), FL_OK);
+    CHECK_INT(e.l.step, FL_STEP_DONE);
+    CHECK_INT(e.cfg.logged_in, 1);   /* preserved despite the 101 */
+    CHECK_INT(e.l.eula_signed, 0);
+    teardown(&e);
+
+    /* --- EULA: disabled by tenant config -> signlist not even fetched */
+    setup(&e);
+    company(&e);
+    e.cfg.logged_in = 1;
+    e.l.step = FL_STEP_DONE;
+    mock_add(&e.m, "/api/v1/config/agreement", 200, "{\"code\":0,\"data\":{\"enable\":false}}", NULL);
+    nreq_before = e.m.nreqs;
+    CHECK_INT(fl_login_eula_check(&e.l), FL_OK);
+    CHECK_INT(e.m.nreqs, nreq_before + 1);
+    CHECK_INT(e.l.eula_unsigned, 0);
+    teardown(&e);
 }
 
 /* ---------------------------------------------------------------------------

@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+### Added
+- QR-code login and third-party SSO with PKCE (polling flows in the window
+  and TUI; QR shown as link + copy, SSO accepts a pasted `corplink://`
+  callback), plus post-login EULA check/sign with tolerant parsing that
+  never blocks login. Response schemas still need live-tenant verification.
+- Proxy mode: SOCKS5 UDP ASSOCIATE relay, IPv6 through the tunnel, IP
+  fragment reassembly and outbound fragmentation, TCP SACK, window scaling
+  and Reno-style congestion control in the user-space stack.
+- DNS proxy also serves TCP; split-domain answers teach dynamic-domain
+  routes (`/32`s into the tunnel, removed on disconnect).
+- 0x81 detect ping sent on connect and with each report (RTT/loss stats,
+  ranking helper), MTU probing helpers, and server-pushed route/DNS/MTU
+  changes applied from `/vpn/report` replies.
+- CI workflow (`.github/workflows/ci.yml`); CMake project version now 0.3.0.
+
 ### Fixed
 - Login session persistence: the session is now saved before the best-effort
   signing-rules fetch after sign-in (a 101 from that fetch used to clear

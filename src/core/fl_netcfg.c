@@ -276,6 +276,110 @@ fail:
     return -1;
 }
 
+static void strlist_remove(fl_strlist *l, const char *s) {
+    for (int i = 0; i < l->n; i++) {
+        if (!strcmp(l->v[i], s)) {
+            free(l->v[i]);
+            memmove(&l->v[i], &l->v[i + 1], sizeof *l->v * (size_t)(l->n - i - 1));
+            l->n--;
+            return;
+        }
+    }
+}
+
+int fl_net_add_route(fl_net_state *st, const fl_cmd_runner *r, const char *route,
+                     char *err, size_t errcap) {
+    char net[96];
+    int fam = fl_route_normalise(route, net, sizeof net);
+    if (!fam) {
+        if (err) snprintf(err, errcap, "not a route: %s", route ? route : "");
+        return -1;
+    }
+    if (!st->up) {
+        if (err) snprintf(err, errcap, "tunnel is not up");
+        return -1;
+    }
+    fl_strlist *plan = fam == 6 ? &st->plan.routes6 : &st->plan.routes4;
+    if (fl_strlist_has(plan, net)) return 0;
+    char dev[48];
+    snprintf(dev, sizeof dev, "dev %s", FL_TUN_NAME);
+    if (add_route(st, r, fam == 6, net, dev)) {
+        if (err) snprintf(err, errcap, "ip route add %s failed", net);
+        return -1;
+    }
+    fl_strlist_add(plan, net);
+    return 1;
+}
+
+int fl_net_remove_route(fl_net_state *st, const fl_cmd_runner *r, const char *route,
+                        char *err, size_t errcap) {
+    char net[96];
+    int fam = fl_route_normalise(route, net, sizeof net);
+    if (!fam) {
+        if (err) snprintf(err, errcap, "not a route: %s", route ? route : "");
+        return -1;
+    }
+    char del[160];
+    snprintf(del, sizeof del, "ip%s route del %s dev %s", fam == 6 ? " -6" : "", net, FL_TUN_NAME);
+    if (!fl_strlist_has(&st->added_routes, del)) return 0;   /* not added by us */
+    if (fl_cmd_line(r, "%s", del)) {
+        if (err) snprintf(err, errcap, "ip route del %s failed", net);
+        return -1;
+    }
+    strlist_remove(&st->added_routes, del);
+    strlist_remove(fam == 6 ? &st->plan.routes6 : &st->plan.routes4, net);
+    return 1;
+}
+
+/* ------------------------------------------------------------ MTU probing */
+
+static int mtu_clamp(int mtu) { return mtu < 576 ? 576 : mtu > 9000 ? 9000 : mtu; }
+
+void fl_mtu_probe_init(fl_mtu_probe *p, int min_mtu, int max_mtu, int max_probes) {
+    memset(p, 0, sizeof *p);
+    p->lo = mtu_clamp(min_mtu);
+    p->hi = mtu_clamp(max_mtu);
+    if (p->hi < p->lo) p->hi = p->lo;
+    p->max_probes = max_probes > 0 ? max_probes : 16;
+}
+
+int fl_mtu_probe_next(fl_mtu_probe *p) {
+    if (p->done) return 0;
+    if (p->probes >= p->max_probes || p->lo > p->hi) {
+        p->done = 1;
+        p->current = 0;
+        return 0;
+    }
+    /* probe the top first (the common case: the configured MTU works),
+     * then binary-search between best+1 and hi */
+    p->current = p->probes == 0 ? p->hi : p->lo + (p->hi - p->lo) / 2;
+    return p->current;
+}
+
+void fl_mtu_probe_report(fl_mtu_probe *p, int size, int success) {
+    if (p->done || size <= 0) return;
+    p->probes++;
+    p->current = 0;
+    if (success) {
+        if (size > p->best) p->best = size;
+        if (size >= p->hi) { p->done = 1; return; }
+        if (size + 1 > p->lo) p->lo = size + 1;
+    } else {
+        if (size - 1 < p->hi) p->hi = size - 1;
+    }
+    if (p->lo > p->hi || p->probes >= p->max_probes) p->done = 1;
+}
+
+int fl_mtu_tunnel_for_path(int path_mtu, int ipv6_outer, int tcp_transport) {
+    int overhead = (ipv6_outer ? 80 : 60) + (tcp_transport ? 4 : 0);
+    return mtu_clamp(path_mtu - overhead);
+}
+
+int fl_mtu_tcp_mss(int mtu, int ipv6_inner) {
+    int mss = mtu - (ipv6_inner ? 60 : 40);
+    return mss < 0 ? 0 : mss;
+}
+
 void fl_net_down(fl_net_state *st, const fl_cmd_runner *r) {
     for (int i = st->added_routes.n - 1; i >= 0; i--) fl_cmd_line(r, "%s", st->added_routes.v[i]);
     fl_strlist_free(&st->added_routes);

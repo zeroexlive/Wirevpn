@@ -167,4 +167,35 @@ void fl_wg_detect_ping(uint32_t seq, uint64_t unix_sec, uint32_t nsec, uint8_t o
 /* validate a detect reply; for pings returns 1 and sets *seq; -1 if malformed */
 int fl_wg_detect_parse(const uint8_t *m, size_t n, int *detect_type, uint32_t *seq);
 
+/* Detect-ping tracker: one outstanding ping at a time, RTT/loss statistics.
+ * Pure state machine (time passed in), used to rank candidate gateways or
+ * transports by measured loss then RTT. Whether a live gateway answers
+ * 0x81 pings at all is still a live-tenant question (README Q13); callers
+ * must treat "no replies" as unknown, not as proof a gateway is down. */
+typedef struct fl_wg_detect_tracker {
+    uint32_t next_seq;
+    uint32_t outstanding_seq;
+    int outstanding;
+    long long sent_ms;
+    uint64_t sent, received, lost;   /* lost = superseded before a reply */
+    long long last_rtt_ms;           /* -1 = no reply yet */
+    long long min_rtt_ms, max_rtt_ms;
+    long long rtt_sum_ms;
+} fl_wg_detect_tracker;
+
+void fl_wg_detect_tracker_init(fl_wg_detect_tracker *t, uint32_t first_seq);
+/* Build the next ping into out[24] and record it as outstanding (a previous
+ * unanswered ping counts as lost). Returns the sequence number used. */
+uint32_t fl_wg_detect_tracker_ping(fl_wg_detect_tracker *t, long long now_ms,
+                                   uint64_t unix_sec, uint32_t nsec, uint8_t out[24]);
+/* Feed a received packet: 1 = matched ping reply (RTT recorded),
+ * 0 = other detect packet, -1 = malformed or unmatched sequence. */
+int fl_wg_detect_tracker_consume(fl_wg_detect_tracker *t, const uint8_t *m, size_t n, long long now_ms);
+/* Mean RTT of replies, or -1 when none arrived. */
+long long fl_wg_detect_tracker_avg_rtt_ms(const fl_wg_detect_tracker *t);
+/* Rank n trackers best-first into order[] (indices): candidates with at
+ * least one reply before silent ones, then lower loss ratio, then lower
+ * mean RTT. Stable for ties. n is bounded by the caller's arrays. */
+void fl_wg_detect_rank(const fl_wg_detect_tracker *t, int n, int *order);
+
 #endif
