@@ -44,7 +44,7 @@ an upstream SOCKS5/HTTP proxy (e.g. v2ray -> FeiLian -> target).
 | **F3** Proxy mode: IPv6 through the tunnel, SOCKS5 UDP ASSOCIATE relay, IP fragment reassembly + outbound fragmentation, TCP SACK/window scaling/Reno congestion control | done, end-to-end tests through the in-test gateway |
 | Vendor extras: 0x81 detect ping (sent on connect + each report, RTT/loss stats, ranking helper), MTU probing helpers, server-pushed route/DNS/MTU changes from report replies, dynamic-domain route learning from DNS answers, DNS over TCP | done; central DNS bloom filters, SPA knock and auto-disconnect policies not implemented (wire format/policy unknown, needs live tenant/spec) |
 | CI (`.github/workflows/ci.yml`: GUI+TUI build, ctest) | written; may need to be added by hand if the GitHub App lacks workflow-file permission |
-| License | none yet (owner decision) |
+| License | Apache-2.0 (`LICENSE`, `NOTICE`); cJSON remains MIT |
 
 ## Reported OS: selectable, and no real system information is sent
 

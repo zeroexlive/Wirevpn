@@ -16,6 +16,8 @@
   ranking helper), MTU probing helpers, and server-pushed route/DNS/MTU
   changes applied from `/vpn/report` replies.
 - CI workflow (`.github/workflows/ci.yml`); CMake project version now 0.3.0.
+- Apache-2.0 `LICENSE` and `NOTICE`; CMake install rules for the binaries
+  and docs.
 
 ### Fixed
 - Login session persistence: the session is now saved before the best-effort

@@ -1,0 +1,10 @@
+corplink-c (Wirevpn)
+Copyright 2026 Lucas (zeroexlive)
+
+This product includes software developed by the corplink-c project.
+
+corplink-c is licensed under the Apache License, Version 2.0; see LICENSE.
+Third-party components remain under their own licenses: cJSON (MIT,
+vendored in third_party/cjson, see its LICENSE) and CUI (fetched at build
+time). FeiLian and CorpLink are trademarks of their respective owners; this
+is an independent clean-room client and is not affiliated with Volcengine.

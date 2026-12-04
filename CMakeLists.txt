@@ -197,3 +197,14 @@ if(FL_BUILD_TESTS)
     add_test(NAME no_sysinfo
              COMMAND sh ${CMAKE_CURRENT_SOURCE_DIR}/tests/check_no_sysinfo.sh ${CMAKE_CURRENT_SOURCE_DIR}/src)
 endif()
+
+# ---------------------------------------------------------------- install
+include(GNUInstallDirs)
+if(TARGET corplink-cui)
+    install(TARGETS corplink-cui RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+endif()
+if(TARGET corplink-tui)
+    install(TARGETS corplink-tui RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+endif()
+install(FILES LICENSE NOTICE README.md CHANGELOG.md
+        DESTINATION ${CMAKE_INSTALL_DOCDIR})
