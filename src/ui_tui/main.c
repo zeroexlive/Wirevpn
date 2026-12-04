@@ -419,6 +419,9 @@ int main(int argc, char **argv) {
 out:
     if (g_quit) printf("\n");
     fl_vpn_free(&vpn);                  /* disconnects: report 101, routes and resolv.conf restored */
+    /* Persist the final session state so the next launch resumes. */
+    if (cfg.path && fl_config_save(&cfg, err, sizeof err))
+        fprintf(stderr, "corplink-tui: session could not be saved: %s\n", err);
     fl_login_free(&l);
     fl_client_free(&c);
     fl_config_free(&cfg);

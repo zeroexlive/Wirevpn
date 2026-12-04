@@ -5,6 +5,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 static void free_strv(char ***v, int *n) {
     for (int i = 0; i < *n; i++) free((*v)[i]);
@@ -74,11 +75,26 @@ static void goto_step(fl_login *l, fl_login_step s) {
     l->step = s;
 }
 
+/* Persist the session (cookies + logged_in) when autosave is on.
+ * Returns 0 when saved or when there is nothing to save to, -1 on error. */
+static int save_session(fl_login *l, char *err, size_t errcap) {
+    fl_client *c = l->c;
+    if (!c->autosave || !c->cfg->path) return 0;
+    return fl_config_save(c->cfg, err, errcap);
+}
+
 static void login_complete(fl_login *l) {
     fl_client *c = l->c;
     c->cfg->logged_in = 1;
     if (l->account) fl_set_str(&c->cfg->last_account, l->account);
     if (l->account_type) fl_set_str(&c->cfg->last_account_type, l->account_type);
+    /* Save the fresh session BEFORE any best-effort follow-up call: the
+     * signing-rules fetch below must never be able to lose it. (It used to
+     * run first, and a 101 from /api/v1/config/client cleared logged_in in
+     * fl_api_call, so the save that followed persisted logged_in=false and
+     * the next launch asked for a password again.) */
+    char err[160] = "";
+    (void)save_session(l, err, sizeof err);
     /* best effort: pick up the server's signing rules (SPEC_VPN §2.3) */
     fl_resp r;
     fl_api_client_config(c, &r);
@@ -86,12 +102,16 @@ static void login_complete(fl_login *l) {
     /* TODO(F2/live tenant): EULA check + sign (GET /api/v1/config/agreement,
      * /api/v2/agreement/signlist, POST /api/v2/agreement/sign). Unknown whether
      * an unsigned EULA blocks API use; see README open questions. */
-    if (c->autosave && c->cfg->path) {
-        char err[128];
-        fl_config_save(c->cfg, err, sizeof err);
-    }
+    c->cfg->logged_in = 1;   /* the login itself just succeeded */
+    int save_rc = save_session(l, err, sizeof err);
     goto_step(l, FL_STEP_DONE);
-    set_msg(l, "Signed in");
+    if (save_rc) {
+        char b[320];
+        snprintf(b, sizeof b, "Signed in, but the session could not be saved: %s", err);
+        set_msg(l, b);
+    } else {
+        set_msg(l, "Signed in");
+    }
 }
 
 int fl_login_apply_next(fl_login *l, const cJSON *next) {
@@ -233,16 +253,72 @@ int fl_login_set_company(fl_login *l, const char *code) {
     return fl_login_start(l);
 }
 
+/* A stored session is the logged_in flag OR a session cookie for the tenant
+ * host. The cookie check recovers configs written by older builds that saved
+ * the cookies but lost the flag, so those users resume without a password. */
+static int has_stored_session(fl_client *c) {
+    if (c->cfg->logged_in) return 1;
+    char *host = NULL, *path = NULL, *query = NULL;
+    fl_url_split(c->cfg->company.domain, &host, &path, &query);
+    time_t now = (time_t)(c->clock ? c->clock(c->clock_user) : (long long)time(NULL));
+    int have = 0;
+    for (int i = 0; host && i < c->cfg->jar.count; i++) {
+        const fl_cookie *ck = &c->cfg->jar.items[i];
+        if (ck->expires && ck->expires <= now) continue;
+        if ((!strcmp(ck->name, "vpn-token") || !strcmp(ck->name, "jwt-token")) &&
+            fl_jar_get(&c->cfg->jar, host, ck->name) == ck->value)
+            have = 1;
+    }
+    free(host);
+    free(path);
+    free(query);
+    return have;
+}
+
 int fl_login_start(fl_login *l) {
     fl_client *c = l->c;
     if (!c->cfg->company.domain) { goto_step(l, FL_STEP_NEED_COMPANY); return FL_ERR_STATE; }
     fl_resp r;
-    if (c->cfg->logged_in) {
+    int session_expired = 0;
+    if (has_stored_session(c)) {
         /* stored session: check that it is still alive */
+        int was_logged_in = c->cfg->logged_in;
         int rc = fl_api_ping(c, &r);
+        long http = r.http_status;
+        l->last_code = rc;
         fl_resp_free(&r);
-        if (rc == FL_OK && c->cfg->logged_in) { goto_step(l, FL_STEP_DONE); set_msg(l, "Signed in"); return FL_OK; }
-        c->cfg->logged_in = 0;
+        if (rc == FL_OK) {
+            c->cfg->logged_in = 1;
+            char err[160] = "";
+            if (!was_logged_in && save_session(l, err, sizeof err)) {
+                char b[320];
+                snprintf(b, sizeof b, "Signed in, but the session could not be saved: %s", err);
+                goto_step(l, FL_STEP_DONE);
+                set_msg(l, b);
+                return FL_OK;
+            }
+            goto_step(l, FL_STEP_DONE);
+            set_msg(l, "Signed in");
+            return FL_OK;
+        }
+        if (rc == FL_CODE_SESSION_INVALID || http == 401 || http == 403 ||
+            (http >= 300 && http < 400)) {
+            /* the server definitively rejected the session: forget it */
+            fl_config_clear_session(c->cfg);
+            char err[128];
+            save_session(l, err, sizeof err);
+            session_expired = 1;
+        } else {
+            /* Transient failure (network down, 5xx, ...): keep the saved
+             * session and go to the main screen. Clearing logged_in here
+             * used to destroy a perfectly good session on any hiccup at
+             * startup; the gateway list surfaces the error and can retry,
+             * and Sign out is still available there. */
+            c->cfg->logged_in = was_logged_in;
+            goto_step(l, FL_STEP_DONE);
+            set_msg(l, "Signed in (session check deferred; saved session kept)");
+            return FL_OK;
+        }
     }
     int rc = fl_api_login_setting(c, &r);
     l->last_code = rc;
@@ -296,7 +372,7 @@ int fl_login_start(fl_login *l) {
     if (!any) l->method_enabled[FL_METHOD_PASSWORD] = 1;
     fl_resp_free(&r);
     goto_step(l, FL_STEP_CHOOSE);
-    set_msg(l, "");
+    set_msg(l, session_expired ? "Session expired. Sign in again." : "");
     return FL_OK;
 }
 

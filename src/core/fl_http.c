@@ -146,11 +146,21 @@ void fl_jar_set_from_header(fl_cookie_jar *j, const char *host, const char *req_
         }
     }
     char *dpath = NULL;
-    if (!path) {   /* RFC 6265 default-path */
-        const char *rp = (req_path && req_path[0] == '/') ? req_path : "/";
-        const char *last = strrchr(rp, '/');
-        dpath = (last && last != rp) ? fl_strndup(rp, (size_t)(last - rp)) : fl_strdup("/");
-        path = dpath;
+    if (!path) {
+        /* Tenant auth cookies must reach every API path (/api/info/ping for
+         * session resume, /api/vpn/list, node calls). Some tenants set them
+         * from /api/v1/login without a Path attribute; the RFC 6265
+         * default-path would scope them to /api/v1 and the saved session
+         * could never be resumed. Same host only: host_only is unchanged. */
+        if (!strcmp(name, "vpn-token") || !strcmp(name, "jwt-token") ||
+            !strcmp(name, "csrf-token") || !strcmp(name, "admin-csrf-token")) {
+            path = "/";
+        } else {   /* RFC 6265 default-path */
+            const char *rp = (req_path && req_path[0] == '/') ? req_path : "/";
+            const char *last = strrchr(rp, '/');
+            dpath = (last && last != rp) ? fl_strndup(rp, (size_t)(last - rp)) : fl_strdup("/");
+            path = dpath;
+        }
     }
     const char *dom = domain ? domain : host;
     if (delete_now) {

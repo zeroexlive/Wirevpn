@@ -156,6 +156,13 @@ int fl_ui_init(fl_ui_state *s, const char *config_path, fl_transport tr, char *e
 void fl_ui_shutdown(fl_ui_state *s) {
     fl_worker_stop(&s->worker);
     if (s->tunnel_ok) { fl_vpn_free(&s->tunnel); s->tunnel_ok = 0; }   /* disconnects: restores routes/DNS */
+    /* Persist the final session state (rotated cookies, logged_in) so the
+     * next launch resumes instead of asking for a password again. */
+    if (s->cfg.path) {
+        char err[160] = "";
+        if (fl_config_save(&s->cfg, err, sizeof err))
+            fprintf(stderr, "corplink-cui: session could not be saved: %s\n", err);
+    }
     fl_vpn_list_free(&s->vpn);
     fl_login_free(&s->login);
     fl_client_free(&s->client);

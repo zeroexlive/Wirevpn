@@ -196,10 +196,11 @@ void suite_dns(void) {
         char seen[256] = "";
         CHECK_INT(upstream_answer(cases[i].vpn ? vpn_fd : loc_fd, 2000, seen, sizeof seen), 0);
         CHECK_STR(seen, cases[i].name);
-        uint8_t ans[512];
+        uint8_t ans[512] = {0};
         struct pollfd pf = { cfd, POLLIN, 0 };
         CHECK(poll(&pf, 1, 2000) == 1);
-        ssize_t r = recv(cfd, ans, sizeof ans, 0);
+        /* non-blocking: a failed poll above must fail the test, not hang it */
+        ssize_t r = recv(cfd, ans, sizeof ans, MSG_DONTWAIT);
         CHECK_INT(r, (long)ql);
         CHECK_INT((ans[0] << 8 | ans[1]), cases[i].id);   /* original transaction id restored */
         CHECK(ans[2] & 0x80);

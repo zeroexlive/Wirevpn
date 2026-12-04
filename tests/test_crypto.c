@@ -268,4 +268,13 @@ void suite_cookies(void) {
     fl_jar_set_from_header(&j, "vpn.example.com", "/", "csrf-token=; Max-Age=0", now);
     CHECK(fl_jar_get(&j, "vpn.example.com", "csrf-token") == NULL);
     fl_jar_free(&j);
+
+    /* auth cookies set without Path (from /api/v1/login) must still reach
+     * /api/info/ping and /api/vpn/list, or a saved session cannot resume */
+    fl_cookie_jar j2 = {0};
+    fl_jar_set_from_header(&j2, "vpn.example.com", "/api/v1/login", "vpn-token=jwt2", now);
+    h = fl_jar_header(&j2, "vpn.example.com", "/api/info/ping", NULL, now);
+    CHECK_STR(h, "vpn-token=jwt2");
+    free(h);
+    fl_jar_free(&j2);
 }

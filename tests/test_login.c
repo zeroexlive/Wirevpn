@@ -9,6 +9,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#include <sys/stat.h>
 #include <sys/utsname.h>
 #include <unistd.h>
 
@@ -272,6 +273,79 @@ void suite_login(void) {
     CHECK_INT(fl_login_start(&e.l), FL_OK);
     CHECK_INT(e.l.step, FL_STEP_DONE);
     teardown(&e);
+
+    /* --- session persistence: login saves, the next launch resumes.
+     * Regression: the best-effort signing-rules fetch after login used to
+     * be able to clear logged_in (101) before the save, so the saved
+     * config said logged_in=false and every launch asked for a password.
+     * The session cookie here also has no Path attribute. */
+    char dir[] = "/tmp/fl-session-XXXXXX";
+    CHECK(mkdtemp(dir) != NULL);
+    char path[300];
+    snprintf(path, sizeof path, "%s/config.json", dir);
+    setup(&e);
+    fl_set_str(&e.cfg.path, path);
+    e.c.autosave = 1;
+    company(&e);
+    mock_add(&e.m, "/api/v1/login", 200, NEXT("{\"action\":\"main\"}"), "vpn-token=jwtSaved");
+    mock_add(&e.m, "/api/v1/config/client", 200, "{\"code\":101,\"message\":\"kicked\"}", NULL);
+    CHECK_INT(fl_login_password(&e.l, FL_METHOD_PASSWORD, "email", "alice@acme.test", "x"), FL_OK);
+    CHECK_INT(e.l.step, FL_STEP_DONE);
+    CHECK_INT(e.cfg.logged_in, 1);
+    struct stat st;
+    CHECK(stat(path, &st) == 0);
+    CHECK_INT(st.st_mode & 0777, 0600);
+    teardown(&e);
+
+    /* next launch: reload, transient ping failure keeps the session,
+     * then a good ping resumes with the saved cookie and no password */
+    setup(&e);
+    char err[200] = "";
+    CHECK_INT(fl_config_load(&e.cfg, path, err, sizeof err), 0);
+    e.c.autosave = 1;
+    CHECK_INT(e.cfg.logged_in, 1);
+    CHECK_STR(fl_jar_get(&e.cfg.jar, "vpn.acme.test", "vpn-token"), "jwtSaved");
+    mock_add(&e.m, "/api/info/ping", 502, "<html>bad gateway</html>", NULL);
+    CHECK_INT(fl_login_start(&e.l), FL_OK);
+    CHECK_INT(e.l.step, FL_STEP_DONE);
+    CHECK_INT(e.cfg.logged_in, 1);
+    const char *cookie = mock_header(mock_last(&e.m), "Cookie");
+    CHECK(cookie && strstr(cookie, "vpn-token=jwtSaved") != NULL);
+    mock_add(&e.m, "/api/info/ping", 200, "{\"code\":0}", NULL);
+    CHECK_INT(fl_login_start(&e.l), FL_OK);
+    CHECK_INT(e.l.step, FL_STEP_DONE);
+    CHECK_INT(mock_pending(&e.m), 0);   /* no login/setting request was needed */
+    teardown(&e);
+
+    /* older config: cookies saved but the logged_in flag lost -> resume */
+    setup(&e);
+    CHECK_INT(fl_config_load(&e.cfg, path, err, sizeof err), 0);
+    e.c.autosave = 1;
+    e.cfg.logged_in = 0;
+    mock_add(&e.m, "/api/info/ping", 200, "{\"code\":0}", NULL);
+    CHECK_INT(fl_login_start(&e.l), FL_OK);
+    CHECK_INT(e.l.step, FL_STEP_DONE);
+    CHECK_INT(e.cfg.logged_in, 1);
+    teardown(&e);
+
+    /* definitive rejection (101) clears the session and persists that */
+    setup(&e);
+    CHECK_INT(fl_config_load(&e.cfg, path, err, sizeof err), 0);
+    e.c.autosave = 1;
+    mock_add(&e.m, "/api/info/ping", 200, "{\"code\":101,\"message\":\"kicked\"}", NULL);
+    mock_add(&e.m, "/api/login/setting", 200, SETTING, NULL);
+    CHECK_INT(fl_login_start(&e.l), FL_OK);
+    CHECK_INT(e.l.step, FL_STEP_CHOOSE);
+    CHECK_INT(e.cfg.logged_in, 0);
+    CHECK(fl_jar_get(&e.cfg.jar, "vpn.acme.test", "vpn-token") == NULL);
+    CHECK(strstr(e.l.message, "Session expired") != NULL);
+    teardown(&e);
+    setup(&e);
+    CHECK_INT(fl_config_load(&e.cfg, path, err, sizeof err), 0);
+    CHECK_INT(e.cfg.logged_in, 0);
+    teardown(&e);
+    unlink(path);
+    rmdir(dir);
 }
 
 /* ---------------------------------------------------------------------------

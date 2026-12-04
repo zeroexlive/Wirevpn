@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+- Login session persistence: the session is now saved before the best-effort
+  signing-rules fetch after sign-in (a 101 from that fetch used to clear
+  `logged_in` before the save, so every launch asked for a password again),
+  a transient failure of the startup session check no longer destroys the
+  saved session, configs that saved cookies but lost the `logged_in` flag
+  resume from the cookies, auth cookies set without a `Path` attribute reach
+  `/api/info/ping`, save failures are reported instead of silent, and the
+  final session state is persisted on exit (window and TUI).
+
 ## 0.3.0 (unreleased): phase F3
 
 ### Added

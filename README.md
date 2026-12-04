@@ -338,6 +338,16 @@ the `spoof` overrides, the signing rules, the optional `sign_secret` and the
 session cookies. Passwords are never stored. They are wiped from memory after
 each request.
 
+The login session is saved in that config: after sign-in the session cookies
+and the signed-in flag are persisted, and the next launch checks the saved
+session (`/api/info/ping`) and goes straight to the gateway list when it is
+still valid — no password needed. A transient failure of that check (network
+down, 5xx) keeps the saved session; only a definitive rejection (code 101,
+401/403, or a redirect) clears it. **Sign out** clears the saved session.
+Note that `sudo` usually changes `HOME`, so a session saved as your normal
+user is not visible to a root run (and vice versa): run consistently as one
+user, or pass the same `--config <path>` to both.
+
 Flow: choose the OS to report and enter the company code (`acme` or
 `acme/<unit>`). Then sign in with e-mail and password (or another method the
 tenant offers). The screens follow the server's
