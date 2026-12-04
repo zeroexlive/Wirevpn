@@ -11,6 +11,7 @@
  * proxy mode needs no privileges. */
 #include "fl_api.h"
 #include "fl_login.h"
+#include "fl_qr.h"
 #include "fl_spoof.h"
 #include "fl_util.h"
 #include "fl_vpn.h"
@@ -208,13 +209,31 @@ static void connect_flow(fl_vpn *v, fl_client *c) {
     fl_vpn_list_free(&vl);
 }
 
-/* QR waiting loop: show the link, poll every 2 s, Enter/q cancels,
+/* Render the QR code as Unicode half-blocks, black on white with the
+ * 4-module quiet zone, so phone cameras can scan it from the terminal. */
+static void print_qr(const char *link) {
+    fl_qr qr;
+    if (fl_qr_encode(link, &qr)) return;   /* too long: link text still shown */
+    for (int y = -4; y < qr.size + 4; y += 2) {
+        printf("  \033[30;47m");
+        for (int x = -4; x < qr.size + 4; x++) {
+            int top = fl_qr_module(&qr, x, y);
+            int bot = fl_qr_module(&qr, x, y + 1);
+            fputs(top && bot ? "█" : top ? "▀" : bot ? "▄" : " ", stdout);
+        }
+        printf(RST "\n");
+    }
+}
+
+/* QR waiting loop: show the code, poll every 2 s, Enter/q cancels,
  * r fetches a fresh code. Synchronous like the rest of the TUI. */
 static void qr_wait(fl_login *l) {
     char shown[1024] = "";
     while (l->step == FL_STEP_QR && !g_quit) {
         if (l->qr_url && strcmp(shown, l->qr_url)) {
-            printf(BOLD "Scan with the FeiLian app:" RST "\n  %s\n", l->qr_url);
+            printf(BOLD "Scan with the FeiLian app:" RST "\n");
+            print_qr(l->qr_url);
+            printf("  %s\n", l->qr_url);
             fl_strlcpy(shown, l->qr_url, sizeof shown);
         }
         show_msg(l);

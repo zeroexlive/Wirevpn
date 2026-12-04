@@ -4,9 +4,10 @@
 
 ### Added
 - QR-code login and third-party SSO with PKCE (polling flows in the window
-  and TUI; QR shown as link + copy, SSO accepts a pasted `corplink://`
-  callback), plus post-login EULA check/sign with tolerant parsing that
-  never blocks login. Response schemas still need live-tenant verification.
+  and TUI; graphical QR code from the built-in `fl_qr` encoder, SSO accepts
+  a pasted `corplink://` callback), plus post-login EULA check/sign with
+  tolerant parsing that never blocks login. Response schemas still need
+  live-tenant verification.
 - Proxy mode: SOCKS5 UDP ASSOCIATE relay, IPv6 through the tunnel, IP
   fragment reassembly and outbound fragmentation, TCP SACK, window scaling
   and Reno-style congestion control in the user-space stack.

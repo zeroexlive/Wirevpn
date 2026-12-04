@@ -1,5 +1,6 @@
 /* fl_ui.c - CUI screens. See fl_ui.h. */
 #include "fl_ui.h"
+#include "fl_qr.h"
 #include "fl_spoof.h"
 #include "fl_util.h"
 
@@ -464,12 +465,46 @@ static void screen_webview(cui_ctx *ui, fl_ui_state *s) {
     if (cui_button(ui, "Back to sign in")) fl_login_back(&s->login);
 }
 
+/* graphical QR code for the login link (encoded once per link, cached) */
+typedef struct { const fl_qr *qr; } qr_paint_user;
+
+static void qr_paint(cui_ctx *ui, cui_rect rect, void *user) {
+    const fl_qr *qr = ((const qr_paint_user *)user)->qr;
+    cui_draw_rect(ui, rect, CUI_CORNERS(0), CUI_RGB(0xffffff));
+    float cell = rect.w / (float)(qr->size + 8);   /* 4-module quiet zone */
+    for (int y = 0; y < qr->size; y++) {
+        int x = 0;
+        while (x < qr->size) {
+            if (!fl_qr_module(qr, x, y)) { x++; continue; }
+            int x0 = x;
+            while (x < qr->size && fl_qr_module(qr, x, y)) x++;
+            cui_rect r = { rect.x + (x0 + 4) * cell, rect.y + (y + 4) * cell,
+                           (x - x0) * cell, cell };
+            cui_draw_rect(ui, r, CUI_CORNERS(0), CUI_RGB(0x000000));
+        }
+    }
+}
+
+static void draw_qr(cui_ctx *ui, const char *link) {
+    static char cached_link[1024];
+    static fl_qr cached_qr;
+    static int cached_ok;
+    if (strcmp(cached_link, link)) {
+        fl_strlcpy(cached_link, link, sizeof cached_link);
+        cached_ok = fl_qr_encode(link, &cached_qr) == 0;
+    }
+    if (!cached_ok) return;   /* too long to encode: link text still shown */
+    qr_paint_user u = { &cached_qr };
+    cui_canvas(ui, "qrcode", CUI_PX(252), CUI_PX(252), qr_paint, &u, sizeof u);
+}
+
 static void screen_qr(cui_ctx *ui, fl_ui_state *s) {
     cui_heading(ui, "QR-code login", 2);
     cui_secondary(ui, "Scan this code with the FeiLian app, then confirm on your phone. "
                       "A fresh code is fetched automatically when this one expires.");
     const char *link = s->login.qr_url ? s->login.qr_url : s->poll_link;
     if (link && *link) {
+        draw_qr(ui, link);
         cui_text(ui, link);
         cui_copy_button(ui, "copyqr", link);
     }
@@ -723,6 +758,9 @@ void fl_ui_frame(cui_ctx *ui, fl_ui_state *s) {
                     (s->job == FL_JOB_QR_START || s->job == FL_JOB_QR_POLL ||
                      s->job == FL_JOB_QR_REFRESH || s->job == FL_JOB_SSO_START ||
                      s->job == FL_JOB_SSO_POLL || s->job == FL_JOB_SSO_CALLBACK)) {
+                    if (s->job == FL_JOB_QR_START || s->job == FL_JOB_QR_POLL ||
+                        s->job == FL_JOB_QR_REFRESH)
+                        draw_qr(ui, s->poll_link);   /* stay scannable while polling */
                     cui_text(ui, s->poll_link);
                     cui_copy_button(ui, "copypoll", s->poll_link);
                 }

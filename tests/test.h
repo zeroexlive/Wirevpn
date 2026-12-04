@@ -29,6 +29,7 @@ void suite_f3login(void);
 void suite_upstream(void);
 void suite_netstack(void);
 void suite_proxymode(void);
+void suite_qr(void);
 void print_wg_vectors(void);
 void print_vectors(void);
 int  print_sign_real(void);

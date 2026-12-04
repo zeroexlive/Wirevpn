@@ -24,7 +24,7 @@ an upstream SOCKS5/HTTP proxy (e.g. v2ray -> FeiLian -> target).
 | Request signing (`Sign: v1;…`, HKDF + HMAC-SHA256, rules from `signing_config` or the local defaults 510/542) | done; needs the root secret, see below |
 | Tenant TLS: custom CA from `self_signed_cert`, key pin from `public_key` (PEM key/cert or `sha256//`) | done; the pin format is unverified |
 | Login state machine on `next.action`: password (AES), LDAP, RADIUS + challenge, TOTP, SMS/e-mail code, 2FA (`mobile`, `email`, `otp`, `password`), SelectUser, ChangeInitPassword / ForgetPassword (+ skip), OpenWebview, GoToLink | done |
-| QR-code login, third-party SSO with PKCE | implemented (polling flows, window + TUI); response schemas unverified against a live tenant, QR shown as link + copy (no graphical QR rendering) |
+| QR-code login, third-party SSO with PKCE | implemented (polling flows, window + TUI, graphical QR code rendered by the built-in encoder `fl_qr`); response schemas unverified against a live tenant |
 | EULA check/sign after login | implemented, tolerant parsing, never blocks login; schemas unverified against a live tenant |
 | Gateway list (`/api/vpn/list`) | done |
 | Logout (`/api/logout?logout_all=false&code=…`) | done |
